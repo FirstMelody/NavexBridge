@@ -1,0 +1,161 @@
+using System.Numerics;
+using System.Reflection;
+using Dalamud.Plugin;
+
+namespace NavexBridge;
+
+internal sealed class NavexRuntime
+{
+    private readonly object service;
+    private readonly MethodInfo planAsync;
+    private readonly PropertyInfo result, ground, mesh;
+    private readonly Func<object?> current;
+    private readonly Func<Vector3> position;
+    private readonly Func<bool> diving;
+    private readonly Func<Vector3, bool> underwater;
+    private readonly object groundMode, flightMode, hybridMode;
+    private readonly FloorQuery floor;
+    private readonly PathCodec paths;
+    private readonly Func<ulong, bool> execute;
+    private readonly Func<ulong> currentId;
+    private readonly Action stop;
+    private readonly Func<bool> running;
+    private readonly Func<List<Vector3>> remaining;
+    public Func<long> Epoch { get; }
+    public Func<bool> IsCurrent { get; private init; } = () => true;
+
+    public NavexControls Controls { get; private init; } = null!;
+    private readonly Func<bool> allowed;
+    private readonly Action<bool> setAllowed;
+    public bool MovementAllowed { get => allowed(); set => setAllowed(value); }
+    private readonly AvoidancePlanner avoidance;
+
+    public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi)
+    {
+        var local = ReflectionAccess.Field(plugin, "<plugin>P");
+        var field = ReflectionAccess.FindField(local, "instance");
+        var instance = field.GetValue(local) ?? throw new InvalidOperationException("Navex is unloading");
+        var provider = (IServiceProvider)ReflectionAccess.Field(instance, "serviceProvider");
+        var assembly = instance.GetType().Assembly;
+        object Get(string name) => provider.GetService(assembly.Require("Navex." + name))
+            ?? throw new InvalidOperationException("Missing Navex service " + name);
+        return new(Get("Runtime.NavDataStore"), Get("Runtime.NavigationService"), Get("Runtime.NavigationPlanStore"),
+            Get("Runtime.NavigationMoveExecutor"), Get("Game.GameWorldState"),
+            pi.GetIpcSubscriber<ulong, bool>("Navex.Move.Execute").InvokeFunc,
+            pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction)
+        {
+            Controls = new(Get("Hosting.PluginConfigStore"), Get("UI.Windows.MainWindow"), Get("Game.GameWorldState")),
+            // A reload can replace LocalPlugin.instance between two consecutive framework updates.
+            IsCurrent = () => ReferenceEquals(field.GetValue(local), instance)
+        };
+    }
+
+    internal NavexRuntime(object data, object service, object store, object executor, object world,
+        Func<ulong, bool> execute, Action stop)
+    {
+        this.service = service;
+        this.execute = execute;
+        this.stop = stop;
+        Epoch = data.Getter<long>("SessionEpoch");
+        current = data.Getter<object?>("Current");
+        ground = data.GetType().Property("Current").PropertyType.Property("Ground");
+        mesh = ground.PropertyType.Property("Mesh");
+        floor = new(mesh.PropertyType, ground.PropertyType.Assembly);
+        paths = new(store);
+        position = world.Getter<Vector3>("ReferencePosition");
+        diving = executor.Getter<bool>("IsDiving");
+        currentId = executor.Getter<ulong>("CurrentPlanID");
+        running = executor.Getter<bool>("IsRunning");
+        allowed = executor.Getter<bool>("MovementAllowed");
+        setAllowed = executor.GetType().Property("MovementAllowed").SetMethod!.CreateDelegate<Action<bool>>(executor);
+        avoidance = new(service);
+        remaining = executor.Getter<List<Vector3>>("Waypoints");
+        underwater = service.GetType().Method("IsUnderWater", typeof(Vector3)).CreateDelegate<Func<Vector3, bool>>(service);
+        planAsync = service.GetType().GetMethod("PlanAsync") ?? throw new MissingMethodException("PlanAsync");
+        result = planAsync.ReturnType.Property("Result");
+        var mode = planAsync.GetParameters()[2].ParameterType;
+        groundMode = Enum.Parse(mode, "Ground");
+        flightMode = Enum.Parse(mode, "Flight");
+        hybridMode = Enum.Parse(mode, "Hybrid");
+    }
+
+    public Vector3? Floor(Vector3 p, bool allowUnreachable, float range)
+    {
+        if (current() is not { } snapshot || ground.GetValue(snapshot) is not { } terrain) return null;
+        return floor.Find(mesh.GetValue(terrain)!, p, allowUnreachable, range);
+    }
+
+    private object? Mesh => current() is { } snapshot && ground.GetValue(snapshot) is { } terrain
+        ? mesh.GetValue(terrain) : null;
+
+    public Vector3? Nearest(Vector3 p, float xz, float height, bool allow) =>
+        Mesh is { } m ? floor.Nearest(m, p, xz, height, allow).Point : null;
+
+    public bool Contains(Vector3 p, float height, bool allow) =>
+        Mesh is { } m && floor.Nearest(m, p, 0, height, allow).Over;
+
+    public Vector3? Flag() => Controls.Flag() is { } p ? Floor(new(p.X, 1024, p.Y), true, 5) : null;
+
+    public (Vector3, Vector3) Bitmap(List<Vector3> starts, string file, float size, Vector3? min = null, Vector3? max = null) =>
+        BitmapExport.Build(Mesh ?? throw new InvalidOperationException("Ground mesh not ready"), floor, starts, file, size, min, max);
+
+    public int Mode(Vector3 to, bool fly) => !fly ? 1 : diving() || underwater(to) ? 0 : 2;
+
+    public async Task<Route> Plan(Vector3 from, Vector3 to, bool fly, float range, CancellationToken token, AvoidZone? avoid = null)
+    {
+        object mode = !fly ? groundMode : diving() || underwater(from) || underwater(to) ? hybridMode : flightMode;
+        if (avoid is not { Radius: > 0 } zone)
+            return await ReadRoute((Task)planAsync.Invoke(service, [from, to, mode, range, token])!,
+                !fly && range == 0 ? from : null).ConfigureAwait(false);
+
+        // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
+        var epoch = Epoch();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(8));
+        var direct = await ReadRoute(avoidance.Start(from, to, mode, range, zone, diving(), budget.Token)).ConfigureAwait(false);
+        if (zone.Clear(from, direct.Ends, fly)) return direct;
+        // Hybrid planning uses live game state. Only retry pure mesh / volume searches off-thread.
+        if (!Equals(mode, hybridMode))
+        {
+            foreach (var via in zone.Detours(from, to, fly))
+            {
+                if (!zone.Clear(from, [via, to], fly)) continue;
+                budget.Token.ThrowIfCancellationRequested();
+                if (epoch != Epoch()) throw new OperationCanceledException();
+                var first = await ReadRoute(avoidance.Start(from, via, mode, 0, zone, false, budget.Token)).ConfigureAwait(false);
+                if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
+                if (epoch != Epoch()) throw new OperationCanceledException();
+                var second = await ReadRoute(avoidance.Start(first.Ends[^1], to, mode, range, zone, false, budget.Token)).ConfigureAwait(false);
+                if (second.Ends.Length != 0 && zone.Clear(first.Ends[^1], second.Ends, fly))
+                    return paths.Join(first, second, to, fly, range);
+            }
+        }
+        return new(direct.Path, []);
+    }
+
+    private async Task<Route> ReadRoute(Task task, Vector3? groundStart = null)
+    {
+        await task.ConfigureAwait(false);
+        var path = result.GetValue(task)!;
+        return paths.Decode(path, groundStart);
+    }
+
+    public Vector3 Position => position();
+    public ulong Execute(Route? original, List<Vector3> points, bool fly, float tolerance, long epoch)
+    {
+        object path = original == null
+            ? paths.Import(position(), points, fly, fly && diving(), tolerance)
+            : paths.WithTolerance(original.Path, tolerance);
+        return paths.Execute(path, points[^1], epoch, execute);
+    }
+
+    public bool Owns(ulong id) => id != 0 && currentId() == id;
+    public bool Running(ulong id) => Owns(id) && running();
+    public List<Vector3> Remaining(ulong id) => Running(id) ? remaining() : [];
+    public void Stop(ulong id)
+    {
+        if (Owns(id)) stop();
+    }
+}
+
+internal sealed record Route(object Path, Vector3[] Ends, string? Diagnostic = null);

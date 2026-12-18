@@ -1,0 +1,84 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Download and verify Dalamud CN and Navex
+        shell: pwsh
+        run: |
+          function Get-ReferenceArchive($url, $file, $sha256) {
+            curl.exe -fsSL --retry 3 --max-time 120 -o $file $url
+            if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $sha256) {
+              throw "Could not verify $file"
+            }
+          }
+          Set-Location $env:RUNNER_TEMP
+          Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-17-03/latest.7z' 'dalamud.7z' 'B33C3AC1F64B77B21256242F9891F264C95A3056D3B6577E8357D695A70DC47D'
+          Get-ReferenceArchive 'https://github.com/AtmoOmen/Navex/releases/download/0.9.2.0/latest.zip' 'navex.zip' 'DFEA8291A9FB1F3D78156C0726D5A3730F96190BFD06AF8C50750CD50109115A'
+          New-Item -ItemType Directory -Path dalamud
+          tar.exe -xf dalamud.7z -C dalamud
+          if ($LASTEXITCODE) { throw 'Dalamud extraction failed' }
+          Expand-Archive navex.zip navex
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex" -DalamudDir "$env:RUNNER_TEMP/dalamud"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: NavexBridge
+          path: |
+            artifacts/NavexBridge-*.zip
+            artifacts/pluginmaster.json
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.repository == 'FirstMelody/NavexBridge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: navexbridge-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: NavexBridge
+      - name: Publish new versions only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er '.[0].AssemblyVersion' pluginmaster.json)
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
+          tag="v$version"
+          zip="NavexBridge-$version.zip"
+          test -s "$zip"
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skipping release."
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already exists."
+            exit 0
+          fi
+          gh release create "$tag" "$zip" pluginmaster.json --target "$GITHUB_SHA" \
+            --title "NavexBridge $version" --generate-notes \
+            --notes "需要 Navex。请先卸载原版 vnavmesh，再安装 NavexBridge。安装说明见 https://github.com/FirstMelody/NavexBridge#安装"

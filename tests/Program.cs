@@ -1,0 +1,287 @@
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.Loader;
+using NavexBridge;
+
+if (args.Length < 2) throw new ArgumentException("Expected paths to unpacked Navex and Dalamud directories");
+var navDir = Path.GetFullPath(args[0]);
+var dalamudDir = Path.GetFullPath(args[1]);
+var context = new AssemblyLoadContext("NavexBridge.Integration", isCollectible: true);
+context.Resolving += (alc, name) =>
+{
+    foreach (var dir in new[] { navDir, dalamudDir })
+    {
+        var file = Path.Combine(dir, name.Name + ".dll");
+        if (File.Exists(file)) return alc.LoadFromAssemblyPath(file);
+    }
+    return null;
+};
+var nav = context.LoadFromAssemblyPath(Path.Combine(navDir, "Navex.dll"));
+var core = context.LoadFromAssemblyName(new("Navex.Core"));
+var detour = context.LoadFromAssemblyName(new("DotRecast.Detour"));
+var dalamud = context.LoadFromAssemblyName(new("Dalamud"));
+int passed = 0;
+void Check(bool ok, string description)
+{
+    if (!ok) throw new Exception(description);
+    Console.WriteLine("PASS " + description);
+    passed++;
+}
+object New(Type type, params object?[] a) => Activator.CreateInstance(type, a)!;
+Type Runtime(string type) => nav.Require("Navex.Runtime." + type);
+Type Detour(string type) => detour.Require("DotRecast.Detour." + type);
+bool HasField(Type type, string name) => type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic) != null;
+
+Check(HasField(dalamud.Require("Dalamud.Plugin.ExposedPlugin"), "<plugin>P") &&
+      HasField(dalamud.Require("Dalamud.Plugin.Internal.Types.LocalPlugin"), "instance") &&
+      HasField(nav.Require("Navex.Plugin"), "serviceProvider"), "plugin discovery fields");
+foreach (var prop in new[]{"IsDiving","IsRunning","Waypoints","CurrentPlanID"})
+    Check(Runtime("NavigationMoveExecutor").Property(prop).CanRead, "executor." + prop);
+Check(nav.Require("Navex.Game.GameWorldState").Property("ReferencePosition").PropertyType == typeof(Vector3), "player position binding");
+
+// Three stacked walkable surfaces, with the top one marked unreachable.
+var pars = New(Detour("DtNavMeshCreateParams"));
+void Set(string field, object value) => pars.GetType().GetField(field)!.SetValue(pars, value);
+var vertices = new List<int>();
+var polygons = new List<int>();
+foreach (var h in new[]{1, 6, 11})
+{
+    var i = vertices.Count / 3;
+    vertices.AddRange([0,h,0, 0,h,10, 10,h,10, 10,h,0]);
+    polygons.AddRange([i,i+1,i+2,i+3, 65535,65535,65535,65535]);
+}
+Set("verts", vertices.ToArray());
+Set("vertCount", 12);
+Set("polys", polygons.ToArray());
+Set("polyFlags", new[]{1,1,129});
+Set("polyAreas", new int[3]);
+Set("polyCount", 3);
+Set("nvp", 4);
+Set("cs",1f);
+Set("ch",1f);
+Set("walkableClimb",0.3f);
+Set("walkableHeight",2f);
+Set("walkableRadius",0.4f);
+Set("bmax",New(pars.GetType().GetField("bmax")!.FieldType,10f,15f,10f));
+Set("buildBvTree",true);
+var meshData = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
+var mesh = New(Detour("DtNavMesh"));
+var status = mesh.GetType().Method("Init",meshData.GetType(),typeof(int),typeof(int)).Invoke(mesh,[meshData,4,0])!;
+Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real DotRecast mesh");
+
+var data = New(Runtime("NavDataStore"));
+var terrain = New(core.Require("Navex.Core.Data.GroundNavData"),null,mesh,0,0,null);
+var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
+var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,null,links);
+data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
+using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
+var planner = New(core.Require("Navex.Core.Query.Ground.GroundPlanner"));
+using var service = (IDisposable)New(Runtime("NavigationService"),data,planner,null,null,null,null,null,null,null,null);
+var start = new Vector3(2,1,2);
+var end = new Vector3(7,1,7);
+var player = new Player { ReferencePosition = start };
+var exec = new Executor();
+bool Begin(ulong id)
+{
+    object?[] a = [id,null];
+    if (!(bool)store.GetType().GetMethod("TryBeginExecution")!.Invoke(store,a)!) return false;
+    exec.CurrentPlanID = id;
+    exec.Path = a[1];
+    exec.IsRunning = true;
+    exec.Waypoints = [.. new PathCodec(store).Export(exec.Path!)];
+    return true;
+}
+void Stop()
+{
+    exec.IsRunning = false;
+    exec.CurrentPlanID = 0;
+}
+var backend = new NavexRuntime(data,service,store,exec,player,Begin,Stop);
+Check(backend.Floor(new(5,5.9f,5),true,0.2f)?.Y == 1, "floor below, ignoring closer overhead surface");
+Check(backend.Floor(new(5,6,5),true,0.2f)?.Y == 6, "exact floor");
+Check(backend.Floor(new(5,1024,5),true,0.2f)?.Y == 11, "highest floor");
+Check(backend.Floor(new(5,1024,5),false,0.2f)?.Y == 6, "unreachable filtered");
+Check(backend.Floor(new(5,0,5),true,0.2f) == null && backend.Floor(new(100,10,5),true,0.2f) == null, "no floor");
+var log = new List<string>();
+var session = new NavigationSession(backend,log.Add);
+List<Vector3> Finish(Task<List<Vector3>> task)
+{
+    if (!SpinWait.SpinUntil(() => { session.Tick(); return task.IsCompleted; },5000)) throw new TimeoutException();
+    return task.GetAwaiter().GetResult();
+}
+using var cts = new CancellationTokenSource();
+var path = Finish(session.Plan(start,end,false,cts.Token));
+Check(path.Count >= 2 && path[0] == start && Vector3.Distance(path[^1],end)<0.01f, "Navex PlanAsync and Questionable start");
+session.Stop();
+session.Move([..path.Skip(1)],false);
+cts.Cancel();
+session.Tick();
+Check(log.Last().Contains("native") && session.Running && session.Remaining.Count == path.Count-1, "Stop / Move / late cancel keeps native plan");
+session.Stop();
+Check(!session.Running && session.Remaining.Count == 0, "stop and remaining points");
+// Ul'dah, quest 3223 sequence 1. Replay Navex's actual partial corridor into the real plan store.
+var codec = new PathCodec(store);
+var spawn = new Vector3(-119.127075f,2,-139.29877f);
+var crystal = new Vector3(-144.51825f,-1.3580933f,-169.6651f);
+List<Vector3> corridor = [new(-120,2.0999756f,-140.6f),new(-128,-1.8999634f,-152.6f),
+    new(-140.2f,-3.0999756f,-171.2f),new(-142,-3.0999756f,-173.4f),new(-143.2f,-3.0999756f,-173.6f),
+    new(-147,-3.2000122f,-174.2f),new(-147.1f,-2.899994f,-173.7f)];
+object Partial(Vector3 destination, bool flight = false)
+{
+    var template = codec.Import(spawn, corridor, flight, false, 0.25f);
+    var type = template.GetType();
+    return New(type, Enum.Parse(type.Property("Status").PropertyType, "Partial"),
+        type.Property("RequestedMode").GetValue(template), destination, corridor[^1], 0f,
+        type.Property("Steps").GetValue(template));
+}
+var segment = codec.Decode(Partial(crystal), spawn);
+Check(segment.Ends.SequenceEqual(corridor) && Vector3.Distance(segment.Ends[^1], crystal) < 10.9f,
+    "aetheryte partial keeps reachable steps only");
+Check(backend.Execute(segment, corridor, false, 0.25f, backend.Epoch()) != 0 &&
+    exec.Waypoints.SequenceEqual(corridor) &&
+    (Vector3)exec.Path!.GetType().Property("RequestedDestination").GetValue(exec.Path)! == corridor[^1],
+    "partial segment executes through native store without targeting obstacle");
+Stop();
+Check(codec.Decode(Partial(crystal), null).Ends.Length == 0, "partial fallback disabled for strict queries");
+Check(codec.Decode(Partial(crystal,true), spawn).Ends.Length == 0, "reject partial flight");
+Check(codec.Decode(Partial(crystal), corridor[^1]).Ends.Length == 0, "reject stationary partial");
+Check(codec.Decode(Partial(crystal), crystal).Ends.Length == 0, "reject regressive partial");
+Check(codec.Decode(Partial(corridor[^1] + new Vector3(6,0,0)), spawn).Ends.Length == 0, "reject distant partial");
+Check(codec.Decode(Partial(corridor[^1] + new Vector3(0,3,0)), spawn).Ends.Length == 0, "reject partial on wrong floor");
+
+var edited = Finish(session.Plan(start,end,false,default)).Skip(1).ToList();
+edited.Insert(0,new(2,1,6));
+session.Tolerance = 0.4f;
+session.Move(edited,false);
+Check(log.Last().Contains("external") && session.Remaining.SequenceEqual(edited), "modified path kept exactly");
+object FirstStep() => ((System.Collections.IEnumerable)exec.Path!.GetType().Property("Steps").GetValue(exec.Path)!).Cast<object>().First();
+object Prop(string name) => FirstStep().GetType().Property(name).GetValue(FirstStep())!;
+Check((float)Prop("Tolerance") == 0.4f && Prop("Action").ToString() == "Walk", "external tolerance");
+session.Move([end],true);
+Check(Prop("Action").ToString()=="Fly","direct flight");
+exec.IsDiving = true;
+session.Move([end],true);
+Check(Prop("Action").ToString()=="DiveMove","direct dive");
+exec.IsDiving = false;
+exec.CurrentPlanID = 9999;
+session.Stop();
+Check(exec.CurrentPlanID == 9999 && !session.Running,"do not stop another plugin's plan");
+Check(session.Plan(start,end,false,cts.Token).IsCanceled, "pre-cancel");
+Check(session.Simple(end,false,1,(v,m,r) => { exec.IsRunning = false; return exec.CurrentPlanID = 123; }) &&
+      session.SimplePending && !session.Simple(end,false,0,(_,_,_)=>999), "reject concurrent SimpleMove while planning");
+exec.IsRunning = true;
+Check(session.Running && !session.SimplePending,"SimpleMove execution");
+var bad = Finish(session.Plan(start,new(1000,1000,1000),false,default));
+Check(bad.Count == 0,"failed plans do not export a fake start");
+Check(backend.Nearest(new(5,10.9f,5), 1, 8, true)?.Y == 11, "nearest ground point");
+Check(backend.Nearest(new(5,10.9f,5), 1, 8, false)?.Y == 6, "nearest reachable");
+Check(backend.Contains(new(2,1,2), 0.5f, false) && !backend.Contains(new(20,1,2), 0.5f, false), "point over mesh");
+var bmp = Path.Combine(AppContext.BaseDirectory, "test.bmp");
+var bounds = backend.Bitmap([start], bmp, 1);
+var bytes = File.ReadAllBytes(bmp);
+Check(bounds == (new Vector3(0,1,0), new Vector3(10,1,10)), "single start bitmap bounds");
+Check(bytes.Length == 102 && bytes[0] == 66 && bytes[1] == 77 && BitConverter.ToInt32(bytes,10) == 62 &&
+    BitConverter.ToInt32(bytes,18) == 10 && BitConverter.ToInt32(bytes,22) == -10 &&
+    BitConverter.ToInt16(bytes,28) == 1 && BitConverter.ToInt32(bytes,38) == 1024 &&
+    bytes[62] == 0 && bytes[63] == 63 && bytes[65] == 255, "1bpp BMP header, scanlines, palette offset and padding");
+var high = new Vector3(5,6,5);
+Check(backend.Bitmap([start,high],bmp,0.5f).Item2.Y == 6, "multi-level multi-source bitmap");
+Check(backend.Bitmap([start,high],bmp,1,new(0,5,0),new(10,7,10)).Item1.Y == 6, "bounded multi-source bitmap");
+Check(backend.Bitmap([start],bmp,1,new(0,0,0),new(10,2,10)).Item2.Y == 1, "bounded single-source bitmap");
+BitmapExport.Save([[new(0,0,0),new(0,0,4),new(4,0,0)]],bmp,1);
+bytes = File.ReadAllBytes(bmp);
+Check(bytes[62] == 15 && bytes[74] == 127, "triangle raster order and edge inclusion");
+// Two adjacent quads. A seed on the left must also paint the connected right side.
+Set("verts", new[]{0,1,0, 0,1,5, 5,1,5, 5,1,0, 10,1,5, 10,1,0});
+Set("vertCount",6);
+Set("polys",new[]{0,1,2,3, 65535,65535,1,65535, 3,2,4,5, 0,65535,65535,65535});
+Set("polyCount",2);
+Set("polyFlags",new[]{1,1});
+Set("polyAreas",new int[2]);
+var connected = New(Detour("DtNavMesh"));
+var pairData = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
+connected.GetType().Method("Init",pairData.GetType(),typeof(int),typeof(int)).Invoke(connected,[pairData,4,0]);
+var query = new FloorQuery(connected.GetType(),core);
+var pair = BitmapExport.Build(connected,query,[start],bmp,1,null,null);
+Check(pair.Item2.X == 10 && File.ReadAllBytes(bmp)[63] == 63, "bitmap traverses connected neighbors");
+var clipped = BitmapExport.Build(connected,query,[start],bmp,1,new(5,0,0),new(10,2,5));
+Check(clipped.Item1.X == 5, "bounds do not interrupt flood fill");
+var near = Finish(session.Plan(start,end,false,default,10));
+Check(near[^1] == start, "ground planning with range");
+session.Tolerance = 0.35f;
+session.Move([..near.Skip(1)], false);
+Check((float)Prop("Tolerance") == 0.35f && log.Last().Contains("native"), "native path follow tolerance");
+session.Stop();
+var avoided = Finish(session.Plan(start,end,false,default,0,new AvoidZone(new(4,1,4),1)));
+Check(avoided.Count >= 3 && avoided[^1] == end && new AvoidZone(new(4,1,4),1).Clear(start,[..avoided],false),
+    "real ground planner takes a detour outside exclusion");
+Check(Finish(session.Plan(start,end,false,default,0,new AvoidZone(end,2))).Count == 0, "reject destination in exclusion");
+Check(Finish(session.Plan(start,end,false,default,0,new AvoidZone(new(100,0,100),1))).Count >= 2,
+    "avoidance accepts clear path");
+Check(new AvoidZone(start,3).Clear(start,[end],false), "can leave an avoidance zone");
+var queued1 = session.Plan(start,end,false,default);
+var queued2 = session.Plan(start,end,false,default);
+Check(session.PendingCount == 2 && session.QueuedCount == 1, "queued count");
+session.CancelAll();
+Check(queued1.IsCanceled && queued2.IsCanceled && session.PendingCount == 0, "cancel active and queued requests");
+session.MovementAllowed = false;
+session.Move([end],false);
+Check(!exec.MovementAllowed && !session.MovementAllowed,"pause survives move start");
+session.MovementAllowed = true;
+Check(exec.MovementAllowed,"resume owned move");
+session.Stop();
+session.MovementAllowed = false;
+Check(session.Simple(end, false, 0, (_, _, _) =>
+{
+    exec.IsRunning = false;
+    exec.MovementAllowed = true;
+    return exec.CurrentPlanID = 567;
+}) && session.SimplePending && !exec.MovementAllowed, "SimpleMove respects pause while planning");
+exec.IsRunning = true;
+Check(session.Running && !session.MovementAllowed, "SimpleMove remains paused on execution");
+session.MovementAllowed = true;
+Check(exec.MovementAllowed, "SimpleMove can resume");
+session.Stop();
+Check(!session.Simple(new(float.NaN, 0, 0), true, 0, (_, _, _) => throw new Exception("invalid move")),
+    "SimpleMove rejects non-finite targets before dispatch");
+Check(Finish(session.Plan(new(float.NaN,0,0),end,true,default)).Count == 0 &&
+    Finish(session.Plan(start,new(float.PositiveInfinity,0,0),false,default)).Count == 0,
+    "invalid coordinates rejected before probing zone data");
+var camera = CameraAlignment.Step(new(1,0,0),0,0,0.05f);
+Check(Math.Abs(camera.H + MathF.PI/10) < 0.0001f && Math.Abs(camera.V + MathF.PI/12) < 0.0001f, "camera yaw speed and pitch");
+var config = new ConfigStore();
+var controls = new NavexControls(config,new MainWindow(),new FlagWorld()) { AutoLoad = true, Dtr = true, Window = true };
+Check(controls.AutoLoad && controls.Dtr && controls.Window && config.Saves == 2, "window, DTR and autoload");
+Check(controls.Flag() == new Vector2(5,3), "flag marker binding");
+var stale = session.Plan(start,end,false,default);
+data.GetType().Method("Clear").Invoke(data,null);
+session.Tick();
+Check(stale.IsCanceled && !session.Running && backend.Floor(start,true,1)==null,"scene invalidation");
+var staleId = new PathCodec(store).Execute(exec.Path!,end,backend.Epoch()-1,_ => throw new Exception("stale execution"));
+Check(staleId == 0, "reject external route on epoch mismatch");
+IpcChecks.Run(Check);
+Console.WriteLine($"{passed} passed");
+
+sealed class ConfigStore
+{
+    public Config Current { get; } = new();
+    public int Saves { get; private set; }
+    public void Save() => Saves++;
+}
+sealed class Config { public bool AutoLoadNavmesh { get; set; } public bool EnableDTR { get; set; } }
+sealed class MainWindow { public bool IsOpen { get; set; } }
+sealed record FlagMarker(Vector2 Position);
+sealed class FlagWorld
+{
+    public bool TryGetFlagMarker(out FlagMarker marker) { marker = new(new(5,3)); return true; }
+}
+sealed class Player { public Vector3 ReferencePosition { get; init; } }
+sealed class Executor
+{
+    public bool MovementAllowed { get; set; } = true;
+    public bool IsDiving { get; set; }
+    public ulong CurrentPlanID { get; set; }
+    public bool IsRunning { get; set; }
+    public object? Path { get; set; }
+    public List<Vector3> Waypoints { get; set; } = [];
+}

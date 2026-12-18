@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../src/NavexBridge.csproj" />
+    <Reference Include="Dalamud" HintPath="$(DalamudDir)\Dalamud.dll" Private="true" />
+  </ItemGroup>
+</Project>
