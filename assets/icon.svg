@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Outer squircle shape -->
+    <clipPath id="squircle">
+      <rect x="12" y="12" width="488" height="488" rx="108" ry="108" />
+    </clipPath>
+
+    <!-- Diagonal split: bottom-left (vnavmesh) and top-right (Navex) -->
+    <clipPath id="half-bl">
+      <polygon points="0,0 512,512 0,512" />
+    </clipPath>
+    <clipPath id="half-tr">
+      <polygon points="0,0 512,0 512,512" />
+    </clipPath>
+
+    <!-- Inner map tile clip for vnavmesh half -->
+    <clipPath id="vnav-map">
+      <rect x="44" y="44" width="424" height="424" rx="64" ry="64" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- ================= BOTTOM-LEFT HALF: vnavmesh ================= -->
+    <g clip-path="url(#half-bl)">
+      <!-- Dark charcoal base -->
+      <rect x="0" y="0" width="512" height="512" fill="#1A1E24" />
+
+      <!-- Simplified green map grid -->
+      <g clip-path="url(#vnav-map)">
+        <rect x="44" y="44" width="424" height="424" fill="#18D86B" />
+
+        <!-- Dark street cuts -->
+        <g stroke="#1A1E24" fill="none" stroke-linecap="butt">
+          <!-- Upper-left angled street -->
+          <line x1="36" y1="176" x2="200" y2="232" stroke-width="26" />
+          <!-- Horizontal lower cross-street -->
+          <line x1="36" y1="392" x2="476" y2="392" stroke-width="26" />
+          <!-- Vertical lower-right street -->
+          <line x1="322" y1="316" x2="322" y2="476" stroke-width="26" />
+          <!-- Central road bed under route -->
+          <path d="M 118 358 L 154 376 L 216 200" stroke-width="46" stroke-linejoin="round" stroke-linecap="round" />
+        </g>
+      </g>
+
+      <!-- Crisp white vnavmesh route connecting pin -> diagonal seam (212,212) -->
+      <path d="M 118 358 L 154 376 L 219 192"
+            fill="none" stroke="#FFFFFF" stroke-width="24"
+            stroke-linecap="round" stroke-linejoin="round" />
+
+      <!-- vnavmesh green map pin (bottom-left) -->
+      <g>
+        <!-- Dark halo/outline for crisp contrast on green map -->
+        <path d="M 106 246
+                 C 82 246 62 266 62 290
+                 C 62 322 106 372 106 372
+                 C 106 372 150 322 150 290
+                 C 150 266 130 246 106 246 Z"
+              fill="#1A1E24" />
+        <!-- Inner bright green pin body -->
+        <path d="M 106 258
+                 C 88 258 74 272 74 290
+                 C 74 314 106 350 106 350
+                 C 106 350 138 314 138 290
+                 C 138 272 124 258 106 258 Z"
+              fill="#18D86B" />
+        <!-- Pin cutout dot -->
+        <circle cx="106" cy="290" r="14" fill="#1A1E24" />
+      </g>
+    </g>
+
+    <!-- ================= TOP-RIGHT HALF: Navex ================= -->
+    <g clip-path="url(#half-tr)">
+      <!-- Navex light cool-gray background -->
+      <rect x="0" y="0" width="512" height="512" fill="#EFF2F7" />
+
+      <!-- Navex muted cool-gray obstacle dots -->
+      <circle cx="252" cy="176" r="16" fill="#BCC6D6" />
+      <circle cx="332" cy="222" r="16" fill="#BCC6D6" />
+
+      <!-- Navex thick dark-navy N-curve starting cleanly at diagonal seam (212,212) -->
+      <path d="M 212 232
+               L 212 162
+               A 40 40 0 0 1 292 162
+               L 292 232
+               A 40 40 0 0 0 372 232
+               L 372 132"
+            fill="none" stroke="#1B2432" stroke-width="34"
+            stroke-linecap="round" stroke-linejoin="round" />
+
+      <!-- Navex signature royal-blue destination dot -->
+      <circle cx="372" cy="128" r="30" fill="#1E60E8" />
+
+      <!-- Subtle border on light top-right edge so icon stays crisp on white backgrounds -->
+      <rect x="16" y="16" width="480" height="480" rx="104" ry="104"
+            fill="none" stroke="#D6DDE8" stroke-width="8" />
+    </g>
+  </g>
+</svg>

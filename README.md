@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="NavexBridge 图标" width="88" />
+
 # NavexBridge
 
 让 Questionable 等调用 vnavmesh 的插件通过 [Navex](https://github.com/AtmoOmen/Navex) 寻路。支持 vnavmesh 1.2.3.15 的 40 个 IPC 和旧国服版的体素查询。
@@ -6,15 +8,15 @@
 
 1. 安装并启用 Navex。当前适配 Navex 0.9.2.0 和 Dalamud API 15。
 2. 停止自动任务，备份配置并卸载原版 vnavmesh。若已加载开发版桥接，也请先停用。
-3. 在 `/xlsettings` 的「实验性功能 → 自定义插件仓库」添加以下独立订阅地址。
+3. 在 `/xlsettings` 的「实验性功能 → 自定义插件仓库」添加以下[共享仓库](https://github.com/FirstMelody/DalamudPlugins)地址：
 
    ```text
-   https://github.com/FirstMelody/NavexBridge/releases/latest/download/pluginmaster.json
+   https://raw.githubusercontent.com/FirstMelody/DalamudPlugins/main/pluginmaster.json
    ```
 
 4. 打开 `/xlplugins`，搜索 `vnavmesh`，选择作者为 **FirstMelody**、简介含 **NavexBridge** 的版本。输入 `/navexbridge` 查看状态。
 
-Questionable 同时检查显示名和内部名，因此两者都保留为 `vnavmesh`。切回原版前，请先卸载桥接并移除独立订阅。
+Questionable 同时检查显示名和内部名，因此两者都保留为 `vnavmesh`。切回原版前，请先卸载桥接。
 
 ## 兼容性
 
