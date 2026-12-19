@@ -29,8 +29,9 @@ internal sealed class NavexRuntime
     private readonly Action<bool> setAllowed;
     public bool MovementAllowed { get => allowed(); set => setAllowed(value); }
     private readonly AvoidancePlanner avoidance;
+    private AetheryteTargets? Aetherytes { get; init; }
 
-    public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi)
+    public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi, AetheryteTargets aetherytes)
     {
         var local = ReflectionAccess.Field(plugin, "<plugin>P");
         var field = ReflectionAccess.FindField(local, "instance");
@@ -44,6 +45,7 @@ internal sealed class NavexRuntime
             pi.GetIpcSubscriber<ulong, bool>("Navex.Move.Execute").InvokeFunc,
             pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction)
         {
+            Aetherytes = aetherytes,
             Controls = new(Get("Hosting.PluginConfigStore"), Get("UI.Windows.MainWindow"), Get("Game.GameWorldState")),
             // A reload can replace LocalPlugin.instance between two consecutive framework updates.
             IsCurrent = () => ReferenceEquals(field.GetValue(local), instance)
@@ -105,8 +107,12 @@ internal sealed class NavexRuntime
     {
         object mode = !fly ? groundMode : diving() || underwater(from) || underwater(to) ? hybridMode : flightMode;
         if (avoid is not { Radius: > 0 } zone)
+        {
+            var plainGround = !fly && range == 0;
+            var matches = plainGround && avoid == null ? Aetherytes?.ForCurrentTerritory() : null;
             return await ReadRoute((Task)planAsync.Invoke(service, [from, to, mode, range, token])!,
-                !fly && range == 0 ? from : null).ConfigureAwait(false);
+                plainGround ? from : null, matches).ConfigureAwait(false);
+        }
 
         // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
         var epoch = Epoch();
@@ -133,11 +139,11 @@ internal sealed class NavexRuntime
         return new(direct.Path, []);
     }
 
-    private async Task<Route> ReadRoute(Task task, Vector3? groundStart = null)
+    private async Task<Route> ReadRoute(Task task, Vector3? groundStart = null, Func<Vector3, bool>? isAetheryte = null)
     {
         await task.ConfigureAwait(false);
         var path = result.GetValue(task)!;
-        return paths.Decode(path, groundStart);
+        return paths.Decode(path, groundStart, isAetheryte);
     }
 
     public Vector3 Position => position();

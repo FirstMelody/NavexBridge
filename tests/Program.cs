@@ -126,14 +126,15 @@ var crystal = new Vector3(-144.51825f,-1.3580933f,-169.6651f);
 List<Vector3> corridor = [new(-120,2.0999756f,-140.6f),new(-128,-1.8999634f,-152.6f),
     new(-140.2f,-3.0999756f,-171.2f),new(-142,-3.0999756f,-173.4f),new(-143.2f,-3.0999756f,-173.6f),
     new(-147,-3.2000122f,-174.2f),new(-147.1f,-2.899994f,-173.7f)];
-object Partial(Vector3 destination, bool flight = false)
+object PartialPath(Vector3 from, List<Vector3> points, Vector3 destination, bool flight = false)
 {
-    var template = codec.Import(spawn, corridor, flight, false, 0.25f);
+    var template = codec.Import(from, points, flight, false, 0.25f);
     var type = template.GetType();
     return New(type, Enum.Parse(type.Property("Status").PropertyType, "Partial"),
-        type.Property("RequestedMode").GetValue(template), destination, corridor[^1], 0f,
+        type.Property("RequestedMode").GetValue(template), destination, points[^1], 0f,
         type.Property("Steps").GetValue(template));
 }
+object Partial(Vector3 destination, bool flight = false) => PartialPath(spawn, corridor, destination, flight);
 var segment = codec.Decode(Partial(crystal), spawn);
 Check(segment.Ends.SequenceEqual(corridor) && Vector3.Distance(segment.Ends[^1], crystal) < 10.9f,
     "aetheryte partial keeps reachable steps only");
@@ -148,6 +149,52 @@ Check(codec.Decode(Partial(crystal), corridor[^1]).Ends.Length == 0, "reject sta
 Check(codec.Decode(Partial(crystal), crystal).Ends.Length == 0, "reject regressive partial");
 Check(codec.Decode(Partial(corridor[^1] + new Vector3(6,0,0)), spawn).Ends.Length == 0, "reject distant partial");
 Check(codec.Decode(Partial(corridor[^1] + new Vector3(0,3,0)), spawn).Ends.Length == 0, "reject partial on wrong floor");
+
+// Quest 677, Bentbranch Meadows. Only the start, destination, last point and count
+// were logged. The intermediate steps are synthetic and must survive decoding unchanged.
+var approach = new Vector3(44.39806f, -11.720445f, 154.1723f);
+var bentbranch = new Vector3(13.076904f, 0.56451416f, 35.90442f);
+var reachable = new Vector3(13.3f, -1.1499939f, 44.300003f);
+var steps = Enumerable.Range(1, 18).Select(i => Vector3.Lerp(approach, reachable, i / 18f)).ToList();
+var reported = PartialPath(approach, steps, bentbranch);
+uint territory = 148;
+int loads = 0;
+var targets = new AetheryteTargets(() => territory, id =>
+{
+    loads++;
+    return id == 148 ? [new(13.09921f, 0.5939448f, 35.92815f)] : [];
+});
+var inShroud = targets.ForCurrentTerritory();
+Check(codec.Decode(reported, approach).Ends.Length == 0, "Bentbranch still requires a verified aetheryte");
+Check(codec.Decode(Partial(crystal), spawn, inShroud).Ends.Length > 0 && loads == 0,
+    "ordinary nearby partial does not load the layout");
+var accepted = codec.Decode(reported, approach, inShroud);
+Check(accepted.Ends.SequenceEqual(steps) && accepted.Ends[^1] == reachable && loads == 1,
+    "Bentbranch accepts all 18 steps to the reachable point 8.57m from the crystal");
+Check(backend.Execute(accepted, steps, false, 0.25f, backend.Epoch()) != 0 &&
+      exec.Waypoints.SequenceEqual(steps) &&
+      (Vector3)exec.Path!.GetType().Property("RequestedDestination").GetValue(exec.Path)! == reachable,
+    "native execution stops at the last step without entering the crystal");
+Stop();
+Check(!inShroud(bentbranch + Vector3.UnitY) && !inShroud(bentbranch + Vector3.UnitX) && loads == 1,
+    "aetheryte match uses the exact 3D location and caches the layout");
+Check(codec.Decode(PartialPath(approach, steps, bentbranch + Vector3.UnitX), approach, inShroud).Ends.Length == 0,
+    "ordinary target near a crystal keeps the 5m limit");
+Check(codec.Decode(reported, null, inShroud).Ends.Length == 0 &&
+      codec.Decode(PartialPath(approach, steps, bentbranch, true), approach, inShroud).Ends.Length == 0,
+    "no aetheryte exception on strict or flight queries");
+Check(codec.Decode(reported, reachable, inShroud).Ends.Length == 0 &&
+      codec.Decode(reported, bentbranch, inShroud).Ends.Length == 0,
+    "aetheryte fallback still requires forward progress");
+bool AcceptsOffset(Vector3 offset) =>
+    codec.Decode(PartialPath(approach, [bentbranch + offset], bentbranch), approach, inShroud).Ends.Length != 0;
+Check(!AcceptsOffset(new(9.9f, 1.8f, 0)) && !AcceptsOffset(new(0, 0, 10)),
+    "aetheryte stop distance is strictly below 10m in 3D");
+Check(!AcceptsOffset(new(7, 1.96f, 0)) && !AcceptsOffset(new(7, -1.96f, 0)),
+    "aetheryte fallback rejects the wrong floor in both directions");
+territory = 132;
+Check(codec.Decode(reported, approach, targets.ForCurrentTerritory()).Ends.Length == 0 &&
+      inShroud(bentbranch) && loads == 2, "territory change cannot reclassify an in-flight query");
 
 var edited = Finish(session.Plan(start,end,false,default)).Skip(1).ToList();
 edited.Insert(0,new(2,1,6));
