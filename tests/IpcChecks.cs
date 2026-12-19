@@ -30,7 +30,7 @@ internal static class IpcChecks
         });
         var framework = Proxy.Make<IFramework>((m,_) => m.Name == "get_IsInFrameworkUpdateThread" ? true : null);
         var commands = Proxy.Make<ICommandManager>((_,_) => true);
-        Plugin Load() => new(pi, framework, null!, null!, commands, null!, null!);
+        Plugin Load() => new(pi, framework, null!, null!, commands);
         using (var plugin = Load())
         {
             check(gates.Count == 41, "40 IPC registrations plus CN voxel query");

@@ -50,7 +50,7 @@ internal sealed class PathCodec
 
     // vnavmesh exposes partial ground corridors. A Navex Partial cannot be executed as-is.
     // Keep the original steps and actions, ending at the reachable point, never at the obstacle.
-    public Route Decode(object path, Vector3? groundStart, Func<Vector3, bool>? isAetheryte = null)
+    public Route Decode(object path, Vector3? groundStart)
     {
         if ((bool)succeeded.GetValue(path)!) return new(path, Export(path));
 
@@ -62,20 +62,14 @@ internal sealed class PathCodec
         var source = steps.GetValue(path)!;
         var points = ((IEnumerable)source).Cast<object>().Select(s => (Vector3)end.GetValue(s)!).ToArray();
         var detail = $"{mode} {status}, requested={target}, final={last}, steps={points.Length}";
-        var delta = last - target;
-        // IPC does not carry the interaction radius. Questionable targets the center of a
-        // large aetheryte but stops within 10m in 3D, often well outside the usual 5m limit.
+        // The caller knows the interaction range. Keep any usable ground segment
+        // that makes progress, without trying to infer that range from its target.
         if (groundStart is { } start && status == "Partial" && mode.Equals(groundMode) &&
             points.Length > 0 && points[^1] == last &&
-            Vector3.DistanceSquared(start, last) > 0.01f && delta.LengthSquared() < Vector3.DistanceSquared(start, target))
+            Vector3.DistanceSquared(last, target) < Vector3.DistanceSquared(start, target))
         {
-            var near = delta.X * delta.X + delta.Z * delta.Z <= 5f * 5f && MathF.Abs(delta.Y) <= 2f;
-            if (near || (delta.LengthSquared() < 10f * 10f && MathF.Abs(delta.Y) <= 1.95f &&
-                         isAetheryte?.Invoke(target) == true))
-            {
-                var segment = pathCtor.Invoke([success, groundMode, last, last, 0f, source]);
-                return new(segment, points, $"{detail}, using reachable endpoint" + (near ? "" : " near large aetheryte"));
-            }
+            var segment = pathCtor.Invoke([success, groundMode, last, last, 0f, source]);
+            return new(segment, points, $"{detail}, using reachable endpoint", IsPartial: true);
         }
         return new(path, [], $"{detail}, rejected");
     }

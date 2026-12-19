@@ -147,8 +147,21 @@ Check(codec.Decode(Partial(crystal), null).Ends.Length == 0, "partial fallback d
 Check(codec.Decode(Partial(crystal,true), spawn).Ends.Length == 0, "reject partial flight");
 Check(codec.Decode(Partial(crystal), corridor[^1]).Ends.Length == 0, "reject stationary partial");
 Check(codec.Decode(Partial(crystal), crystal).Ends.Length == 0, "reject regressive partial");
-Check(codec.Decode(Partial(corridor[^1] + new Vector3(6,0,0)), spawn).Ends.Length == 0, "reject distant partial");
-Check(codec.Decode(Partial(corridor[^1] + new Vector3(0,3,0)), spawn).Ends.Length == 0, "reject partial on wrong floor");
+Check(codec.Decode(Partial(corridor[^1] - new Vector3(25,0,0)), spawn).Ends.SequenceEqual(corridor),
+    "usable partial has no fixed horizontal cutoff");
+Check(codec.Decode(Partial(corridor[^1] - new Vector3(0,15,0)), spawn).Ends.SequenceEqual(corridor),
+    "usable partial has no fixed height cutoff");
+
+// Quest 680, Gridania. The reported eight steps end 5.014m from the NPC.
+// The bridge must preserve the segment even if no better route can be found.
+var plaza = new Vector3(32.48508f, 1.2f, 38.59702f);
+var officer = new Vector3(-69.5354f, -0.50095016f, -9.99469f);
+var stop = new Vector3(-69.1f, -0.5f, -4.999996f);
+var gridania = Enumerable.Range(1, 8).Select(i => Vector3.Lerp(plaza, stop, i / 8f)).ToList();
+var fallback = codec.Decode(PartialPath(plaza, gridania, officer), plaza);
+Check(fallback.IsPartial && fallback.Ends.SequenceEqual(gridania), "quest 680 preserves the reported endpoint");
+Check(codec.Decode(PartialPath(plaza, gridania, officer), null).Ends.Length == 0,
+    "explicit constraints still require a successful plan");
 
 // Quest 677, Bentbranch Meadows. Only the start, destination, last point and count
 // were logged. The intermediate steps are synthetic and must survive decoding unchanged.
@@ -157,44 +170,14 @@ var bentbranch = new Vector3(13.076904f, 0.56451416f, 35.90442f);
 var reachable = new Vector3(13.3f, -1.1499939f, 44.300003f);
 var steps = Enumerable.Range(1, 18).Select(i => Vector3.Lerp(approach, reachable, i / 18f)).ToList();
 var reported = PartialPath(approach, steps, bentbranch);
-uint territory = 148;
-int loads = 0;
-var targets = new AetheryteTargets(() => territory, id =>
-{
-    loads++;
-    return id == 148 ? [new(13.09921f, 0.5939448f, 35.92815f)] : [];
-});
-var inShroud = targets.ForCurrentTerritory();
-Check(codec.Decode(reported, approach).Ends.Length == 0, "Bentbranch still requires a verified aetheryte");
-Check(codec.Decode(Partial(crystal), spawn, inShroud).Ends.Length > 0 && loads == 0,
-    "ordinary nearby partial does not load the layout");
-var accepted = codec.Decode(reported, approach, inShroud);
-Check(accepted.Ends.SequenceEqual(steps) && accepted.Ends[^1] == reachable && loads == 1,
-    "Bentbranch accepts all 18 steps to the reachable point 8.57m from the crystal");
+var accepted = codec.Decode(reported, approach);
+Check(accepted.IsPartial && accepted.Ends.SequenceEqual(steps) && accepted.Ends[^1] == reachable,
+    "Bentbranch accepts all 18 steps without an aetheryte lookup");
 Check(backend.Execute(accepted, steps, false, 0.25f, backend.Epoch()) != 0 &&
       exec.Waypoints.SequenceEqual(steps) &&
       (Vector3)exec.Path!.GetType().Property("RequestedDestination").GetValue(exec.Path)! == reachable,
     "native execution stops at the last step without entering the crystal");
 Stop();
-Check(!inShroud(bentbranch + Vector3.UnitY) && !inShroud(bentbranch + Vector3.UnitX) && loads == 1,
-    "aetheryte match uses the exact 3D location and caches the layout");
-Check(codec.Decode(PartialPath(approach, steps, bentbranch + Vector3.UnitX), approach, inShroud).Ends.Length == 0,
-    "ordinary target near a crystal keeps the 5m limit");
-Check(codec.Decode(reported, null, inShroud).Ends.Length == 0 &&
-      codec.Decode(PartialPath(approach, steps, bentbranch, true), approach, inShroud).Ends.Length == 0,
-    "no aetheryte exception on strict or flight queries");
-Check(codec.Decode(reported, reachable, inShroud).Ends.Length == 0 &&
-      codec.Decode(reported, bentbranch, inShroud).Ends.Length == 0,
-    "aetheryte fallback still requires forward progress");
-bool AcceptsOffset(Vector3 offset) =>
-    codec.Decode(PartialPath(approach, [bentbranch + offset], bentbranch), approach, inShroud).Ends.Length != 0;
-Check(!AcceptsOffset(new(9.9f, 1.8f, 0)) && !AcceptsOffset(new(0, 0, 10)),
-    "aetheryte stop distance is strictly below 10m in 3D");
-Check(!AcceptsOffset(new(7, 1.96f, 0)) && !AcceptsOffset(new(7, -1.96f, 0)),
-    "aetheryte fallback rejects the wrong floor in both directions");
-territory = 132;
-Check(codec.Decode(reported, approach, targets.ForCurrentTerritory()).Ends.Length == 0 &&
-      inShroud(bentbranch) && loads == 2, "territory change cannot reclassify an in-flight query");
 
 var edited = Finish(session.Plan(start,end,false,default)).Skip(1).ToList();
 edited.Insert(0,new(2,1,6));
@@ -253,6 +236,38 @@ var pair = BitmapExport.Build(connected,query,[start],bmp,1,null,null);
 Check(pair.Item2.X == 10 && File.ReadAllBytes(bmp)[63] == 63, "bitmap traverses connected neighbors");
 var clipped = BitmapExport.Build(connected,query,[start],bmp,1,new(5,0,0),new(10,2,5));
 Check(clipped.Item1.X == 5, "bounds do not interrupt flood fill");
+Check(query.Approach(mesh, start, high) == new Vector3(5,1,5),
+    "surface projection stays on the connected floor");
+
+// Two connected quads end at X=10. The NPC stands on a separate island at X=12.
+// Navex's partial plan stops at the portal between the connected quads (X=5).
+Set("verts", new[]{0,1,0, 0,1,5, 5,1,5, 5,1,0, 10,1,5, 10,1,0, 12,1,0, 12,1,5, 14,1,5, 14,1,0});
+Set("vertCount",10);
+Set("polys",new[]{0,1,2,3, 65535,65535,1,65535, 3,2,4,5, 0,65535,65535,65535, 6,7,8,9, 65535,65535,65535,65535});
+Set("polyCount",3);
+Set("polyFlags",new[]{1,1,1});
+Set("polyAreas",new int[3]);
+Set("bmax",New(pars.GetType().GetField("bmax")!.FieldType,14f,15f,10f));
+var islandMesh = New(Detour("DtNavMesh"));
+var islands = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
+islandMesh.GetType().Method("Init",islands.GetType(),typeof(int),typeof(int)).Invoke(islandMesh,[islands,4,0]);
+var islandGround = New(terrain.GetType(),null,islandMesh,0,0,null);
+data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"island",islandGround,null,links)]);
+var npc = new Vector3(12.25f,1,2.5f);
+var closer = Finish(session.Plan(start,npc,false,default));
+Check(closer.Count >= 2 && closer[0] == start && closer[^1] == new Vector3(10,1,2.5f) &&
+      Vector3.Distance(closer[^1],npc) < 3 && closer.All(p => p.X <= 10),
+    "replanned ground path reaches interaction range without crossing the gap");
+session.Move([..closer.Skip(1)],false);
+Check(log.Last().Contains("native") && session.Remaining.SequenceEqual(closer.Skip(1)),
+    "replanned route survives Questionable Skip(1) as a native path");
+session.Stop();
+Check(Finish(session.Plan(start,npc,false,default,1)).Count == 0, "explicit tolerance does not accept the partial");
+Check(Finish(session.Plan(start,npc,false,default,0,new AvoidZone(npc,0))).SequenceEqual(closer),
+    "zero-radius avoidance preserves ordinary ground planning");
+Check(Finish(session.Plan(start,npc,false,default,0,new AvoidZone(new(100,0,100),1))).Count == 0,
+    "avoidance does not reuse an unconstrained partial");
+data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
 var near = Finish(session.Plan(start,end,false,default,10));
 Check(near[^1] == start, "ground planning with range");
 session.Tolerance = 0.35f;

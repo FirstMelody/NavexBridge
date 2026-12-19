@@ -29,9 +29,8 @@ internal sealed class NavexRuntime
     private readonly Action<bool> setAllowed;
     public bool MovementAllowed { get => allowed(); set => setAllowed(value); }
     private readonly AvoidancePlanner avoidance;
-    private AetheryteTargets? Aetherytes { get; init; }
 
-    public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi, AetheryteTargets aetherytes)
+    public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi)
     {
         var local = ReflectionAccess.Field(plugin, "<plugin>P");
         var field = ReflectionAccess.FindField(local, "instance");
@@ -45,7 +44,6 @@ internal sealed class NavexRuntime
             pi.GetIpcSubscriber<ulong, bool>("Navex.Move.Execute").InvokeFunc,
             pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction)
         {
-            Aetherytes = aetherytes,
             Controls = new(Get("Hosting.PluginConfigStore"), Get("UI.Windows.MainWindow"), Get("Game.GameWorldState")),
             // A reload can replace LocalPlugin.instance between two consecutive framework updates.
             IsCurrent = () => ReferenceEquals(field.GetValue(local), instance)
@@ -106,16 +104,16 @@ internal sealed class NavexRuntime
     public async Task<Route> Plan(Vector3 from, Vector3 to, bool fly, float range, CancellationToken token, AvoidZone? avoid = null)
     {
         object mode = !fly ? groundMode : diving() || underwater(from) || underwater(to) ? hybridMode : flightMode;
+        var epoch = Epoch();
         if (avoid is not { Radius: > 0 } zone)
         {
-            var plainGround = !fly && range == 0;
-            var matches = plainGround && avoid == null ? Aetherytes?.ForCurrentTerritory() : null;
-            return await ReadRoute((Task)planAsync.Invoke(service, [from, to, mode, range, token])!,
-                plainGround ? from : null, matches).ConfigureAwait(false);
+            var route = await ReadRoute((Task)planAsync.Invoke(service, [from, to, mode, range, token])!,
+                !fly && range == 0 ? from : null).ConfigureAwait(false);
+            if (!route.IsPartial) return route;
+            return await RefineGround(route, from, to, epoch, token).ConfigureAwait(false);
         }
 
         // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
-        var epoch = Epoch();
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         var direct = await ReadRoute(avoidance.Start(from, to, mode, range, zone, diving(), budget.Token)).ConfigureAwait(false);
@@ -139,11 +137,44 @@ internal sealed class NavexRuntime
         return new(direct.Path, []);
     }
 
-    private async Task<Route> ReadRoute(Task task, Vector3? groundStart = null, Func<Vector3, bool>? isAetheryte = null)
+    private async Task<Route> RefineGround(Route partial, Vector3 from, Vector3 to, long epoch, CancellationToken token)
+    {
+        void CheckScene()
+        {
+            token.ThrowIfCancellationRequested();
+            if (epoch != Epoch()) throw new OperationCanceledException();
+        }
+
+        try
+        {
+            CheckScene();
+            var last = partial.Ends[^1];
+            var distanceSquared = Vector3.DistanceSquared(last, to);
+            bool Closer(Vector3 point) => Vector3.DistanceSquared(point, to) < distanceSquared;
+            if (Mesh is not { } mesh || floor.Approach(mesh, last, to) is not { } candidate || !Closer(candidate))
+                return partial;
+
+            // A projected point is only a candidate. Ask Navex for a complete native
+            // path from the original start, never append an unchecked straight segment.
+            CheckScene();
+            var retry = await ReadRoute((Task)planAsync.Invoke(service, [from, candidate, groundMode, 0f, token])!)
+                .ConfigureAwait(false);
+            CheckScene();
+            if (retry.Ends.Length == 0 || !Closer(retry.Ends[^1])) return partial;
+            return retry with { Diagnostic = $"Ground Partial, requested={to}, original={last}, " +
+                $"replanned to reachable endpoint={retry.Ends[^1]}, steps={retry.Ends.Length}" };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !token.IsCancellationRequested && epoch == Epoch())
+        {
+            return partial with { Diagnostic = $"{partial.Diagnostic}, refinement failed: {ex.GetBaseException().Message}" };
+        }
+    }
+
+    private async Task<Route> ReadRoute(Task task, Vector3? groundStart = null)
     {
         await task.ConfigureAwait(false);
         var path = result.GetValue(task)!;
-        return paths.Decode(path, groundStart, isAetheryte);
+        return paths.Decode(path, groundStart);
     }
 
     public Vector3 Position => position();
@@ -164,4 +195,4 @@ internal sealed class NavexRuntime
     }
 }
 
-internal sealed record Route(object Path, Vector3[] Ends, string? Diagnostic = null);
+internal sealed record Route(object Path, Vector3[] Ends, string? Diagnostic = null, bool IsPartial = false);

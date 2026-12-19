@@ -10,6 +10,11 @@ internal sealed class FloorQuery
     private readonly FieldInfo x, y, z;
     private readonly MethodInfo query, closest, failed, nearest;
     private readonly object all, reachable;
+    private readonly LastPolygon? lastPolygon;
+
+    private delegate long LastPolygon(object query, long startRef, object start, object goal);
+    private delegate TStatus MoveAlongSurface<TQuery, TVector, TFilter, TStatus>(TQuery query, long startRef,
+        TVector start, TVector goal, TFilter filter, out TVector result, Span<long> visited, out int count, int capacity);
 
     public FloorQuery(Type meshType, Assembly core)
     {
@@ -32,19 +37,61 @@ internal sealed class FloorQuery
         object Filter(int exclude) => Activator.CreateInstance(filter, Flag("Ground") | Flag("Water"), exclude, Array.Empty<float>())!;
         all = Filter(0);
         reachable = Filter(Flag("Unreachable"));
+
+        // Span<long> cannot be boxed for MethodInfo.Invoke. Bind a typed delegate in
+        // Navex's load context. Missing support only disables endpoint refinement.
+        var filterType = nearest.GetParameters()[2].ParameterType;
+        var move = type.GetMethod("MoveAlongSurface", [typeof(long), vector, vector, filterType,
+            vector.MakeByRefType(), typeof(Span<long>), typeof(int).MakeByRefType(), typeof(int)]);
+        if (move != null)
+            lastPolygon = (LastPolygon)GetType().GetMethod(nameof(BindSurfaceMove), BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(type, vector, filterType, move.ReturnType).Invoke(this, [move])!;
     }
+
+    private LastPolygon BindSurfaceMove<TQuery, TVector, TFilter, TStatus>(MethodInfo method)
+    {
+        var move = method.CreateDelegate<MoveAlongSurface<TQuery, TVector, TFilter, TStatus>>();
+        return (q, id, start, goal) =>
+        {
+            Span<long> visited = stackalloc long[64];
+            var status = move((TQuery)q, id, (TVector)start, (TVector)goal, (TFilter)reachable,
+                out _, visited, out int count, visited.Length);
+            return count > 0 && !(bool)failed.Invoke(status, null)! ? visited[count - 1] : 0;
+        };
+    }
+
+    // The polygon nearest to the goal may be an island. Follow the surface from
+    // Navex's partial endpoint, then project onto the last polygon actually visited.
+    public Vector3? Approach(object mesh, Vector3 from, Vector3 goal)
+    {
+        if (lastPolygon == null) return null;
+        var q = queryCtor.Invoke([mesh]);
+        // Same initial polygon lookup as Navex GroundPlanner.TrySnapGround.
+        var (id, start, _) = NearestPoly(q, from, 2, 5, false);
+        if (id == 0 || start == null) return null;
+        var target = vectorCtor.Invoke([goal.X, goal.Y, goal.Z]);
+        var last = lastPolygon(q, id, start, target);
+        if (last == 0) return null;
+        object?[] args = [last, target, null, false];
+        return (bool)failed.Invoke(closest.Invoke(q, args), null)! ? null : Read(args[2]!);
+    }
+
+    private Vector3 Read(object v) => new((float)x.GetValue(v)!, (float)y.GetValue(v)!, (float)z.GetValue(v)!);
 
     public (long Ref, Vector3? Point, bool Over) Nearest(object mesh, Vector3 p, float xz, float height, bool allow)
     {
         if (!(xz >= 0 && height >= 0) || !float.IsFinite(xz) || !float.IsFinite(height) ||
             !float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) return default;
-        var q = queryCtor.Invoke([mesh]);
+        var (id, point, over) = NearestPoly(queryCtor.Invoke([mesh]), p, xz, height, allow);
+        return (id, point == null ? null : Read(point), over);
+    }
+
+    private (long Ref, object? Point, bool Over) NearestPoly(object q, Vector3 p, float xz, float height, bool allow)
+    {
         object?[] args = [vectorCtor.Invoke([p.X, p.Y, p.Z]), vectorCtor.Invoke([xz, height, xz]),
                           allow ? all : reachable, 0L, null, false];
         if ((bool)failed.Invoke(nearest.Invoke(q, args), null)! || (long)args[3]! == 0) return default;
-        var point = args[4]!;
-        return ((long)args[3]!, new Vector3((float)x.GetValue(point)!, (float)y.GetValue(point)!,
-            (float)z.GetValue(point)!), (bool)args[5]!);
+        return ((long)args[3]!, args[4], (bool)args[5]!);
     }
 
     public Vector3? Find(object mesh, Vector3 p, bool allowUnreachable, float range)

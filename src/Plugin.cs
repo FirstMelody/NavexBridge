@@ -14,7 +14,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IPluginLog log;
     private readonly IChatGui chat;
     private readonly ICommandManager commands;
-    private readonly AetheryteTargets aetherytes;
     private readonly List<Action> unregister = [];
     private readonly ICallGateSubscriber<bool> ready, groundReady, supportsFlight;
     private readonly ICallGateSubscriber<float> groundProgress, flightProgress;
@@ -29,15 +28,13 @@ public sealed class Plugin : IDalamudPlugin
     private bool alignCamera;
     private string CameraSetting => Path.Combine(pi.ConfigDirectory.FullName, "NavexBridge.camera");
 
-    public Plugin(IDalamudPluginInterface pi, IFramework framework, IPluginLog log, IChatGui chat, ICommandManager commands,
-        IClientState client, IDataManager data)
+    public Plugin(IDalamudPluginInterface pi, IFramework framework, IPluginLog log, IChatGui chat, ICommandManager commands)
     {
         this.pi = pi;
         this.framework = framework;
         this.log = log;
         this.chat = chat;
         this.commands = commands;
-        aetherytes = new(client, data, log);
         ready = pi.GetIpcSubscriber<bool>("Navex.Nav.IsReady");
         groundReady = pi.GetIpcSubscriber<bool>("Navex.Nav.IsGroundReady");
         supportsFlight = pi.GetIpcSubscriber<bool>("Navex.Nav.IsFlightSupported");
@@ -238,7 +235,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (!ready.HasFunction) return;
                 var plugin = pi.InstalledPlugins.FirstOrDefault(p => p.InternalName == "Navex" && p.IsLoaded);
                 if (plugin == null) return;
-                runtime = NavexRuntime.Bind(plugin, pi, aetherytes);
+                runtime = NavexRuntime.Bind(plugin, pi);
                 session = new(runtime, message => log.Debug(message));
                 target = plugin;
                 status = $"Navex {plugin.Version} bound";
