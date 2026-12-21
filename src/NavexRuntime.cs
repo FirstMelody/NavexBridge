@@ -11,8 +11,9 @@ internal sealed class NavexRuntime
     private readonly PropertyInfo result, ground, mesh;
     private readonly Func<object?> current;
     private readonly Func<Vector3> position;
-    private readonly Func<bool> diving;
+    private readonly Func<bool> diving, flying;
     private readonly Func<Vector3, bool> underwater;
+    private readonly Func<Vector3, float, bool> onGround;
     private readonly object groundMode, flightMode, hybridMode;
     private readonly FloorQuery floor;
     private readonly PathCodec paths;
@@ -28,7 +29,7 @@ internal sealed class NavexRuntime
     private readonly Func<bool> allowed;
     private readonly Action<bool> setAllowed;
     public bool MovementAllowed { get => allowed(); set => setAllowed(value); }
-    private readonly AvoidancePlanner avoidance;
+    private readonly RoutePlanner planner;
 
     public static NavexRuntime Bind(IExposedPlugin plugin, IDalamudPluginInterface pi)
     {
@@ -40,7 +41,7 @@ internal sealed class NavexRuntime
         object Get(string name) => provider.GetService(assembly.Require("Navex." + name))
             ?? throw new InvalidOperationException("Missing Navex service " + name);
         return new(Get("Runtime.NavDataStore"), Get("Runtime.NavigationService"), Get("Runtime.NavigationPlanStore"),
-            Get("Runtime.NavigationMoveExecutor"), Get("Game.GameWorldState"),
+            Get("Runtime.NavigationMoveExecutor"), Get("Game.GameWorldState"), Get("Game.GameControlService"),
             pi.GetIpcSubscriber<ulong, bool>("Navex.Move.Execute").InvokeFunc,
             pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction)
         {
@@ -50,7 +51,7 @@ internal sealed class NavexRuntime
         };
     }
 
-    internal NavexRuntime(object data, object service, object store, object executor, object world,
+    internal NavexRuntime(object data, object service, object store, object executor, object world, object control,
         Func<ulong, bool> execute, Action stop)
     {
         this.service = service;
@@ -64,13 +65,16 @@ internal sealed class NavexRuntime
         paths = new(store);
         position = world.Getter<Vector3>("ReferencePosition");
         diving = executor.Getter<bool>("IsDiving");
+        flying = executor.Getter<bool>("IsFlying");
         currentId = executor.Getter<ulong>("CurrentPlanID");
         running = executor.Getter<bool>("IsRunning");
         allowed = executor.Getter<bool>("MovementAllowed");
         setAllowed = executor.GetType().Property("MovementAllowed").SetMethod!.CreateDelegate<Action<bool>>(executor);
-        avoidance = new(service);
+        planner = new(service, control);
         remaining = executor.Getter<List<Vector3>>("Waypoints");
         underwater = service.GetType().Method("IsUnderWater", typeof(Vector3)).CreateDelegate<Func<Vector3, bool>>(service);
+        onGround = service.GetType().Method("IsPointOnGroundMesh", typeof(Vector3), typeof(float))
+            .CreateDelegate<Func<Vector3, float, bool>>(service);
         planAsync = service.GetType().GetMethod("PlanAsync") ?? throw new MissingMethodException("PlanAsync");
         result = planAsync.ReturnType.Property("Result");
         var mode = planAsync.GetParameters()[2].ParameterType;
@@ -99,16 +103,40 @@ internal sealed class NavexRuntime
     public (Vector3, Vector3) Bitmap(List<Vector3> starts, string file, float size, Vector3? min = null, Vector3? max = null) =>
         BitmapExport.Build(Mesh ?? throw new InvalidOperationException("Ground mesh not ready"), floor, starts, file, size, min, max);
 
+    // Match HybridPlanner's landing test. A flight may intentionally end in
+    // mid-air (Questionable also offsets some destinations for its own LandTask).
+    private bool GroundTarget(Vector3 to, float range) => range == 0 && onGround(to, 2f);
+
+    public bool NeedsLanding(Vector3 to, bool fly, float range) => !diving() &&
+        (fly ? !underwater(to) && GroundTarget(to, range) : flying());
+
     public int Mode(Vector3 to, bool fly) => !fly ? 1 : diving() || underwater(to) ? 0 : 2;
+    public ulong CurrentId => currentId();
+
+    private Vector3? LandingBelow(Vector3 start)
+    {
+        // Don't snap up to a bridge overhead or descend through a higher, unwalkable surface.
+        var floorPoint = Floor(start, true, 0);
+        return floorPoint is { } p && Vector3.DistanceSquared(p, start with { Y = p.Y }) < 0.01f &&
+            onGround(p, 0.25f) ? p : null;
+    }
 
     public async Task<Route> Plan(Vector3 from, Vector3 to, bool fly, float range, CancellationToken token, AvoidZone? avoid = null)
     {
-        object mode = !fly ? groundMode : diving() || underwater(from) || underwater(to) ? hybridMode : flightMode;
+        var dive = fly && (diving() || underwater(from) || underwater(to));
+        var land = fly && !dive && GroundTarget(to, range);
+        object mode = !fly ? groundMode : dive || land ? hybridMode : flightMode;
         var epoch = Epoch();
+        if (!fly && flying() && !diving() && Vector3.DistanceSquared(from, Position) <= 4)
+        {
+            if (LandingBelow(from) is not { } touchdown) return paths.NoLanding(to, range);
+            from = touchdown;
+        }
         if (avoid is not { Radius: > 0 } zone)
         {
-            var route = await ReadRoute((Task)planAsync.Invoke(service, [from, to, mode, range, token])!,
-                !fly && range == 0 ? from : null).ConfigureAwait(false);
+            var task = dive ? (Task)planAsync.Invoke(service, [from, to, mode, range, token])!
+                : planner.Start(from, to, mode, range, null, false, token);
+            var route = await ReadRoute(task, !fly && range == 0 ? from : null).ConfigureAwait(false);
             if (!route.IsPartial) return route;
             return await RefineGround(route, from, to, epoch, token).ConfigureAwait(false);
         }
@@ -116,7 +144,7 @@ internal sealed class NavexRuntime
         // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
-        var direct = await ReadRoute(avoidance.Start(from, to, mode, range, zone, diving(), budget.Token)).ConfigureAwait(false);
+        var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, diving(), budget.Token)).ConfigureAwait(false);
         if (zone.Clear(from, direct.Ends, fly)) return direct;
         // Hybrid planning uses live game state. Only retry pure mesh / volume searches off-thread.
         if (!Equals(mode, hybridMode))
@@ -126,10 +154,10 @@ internal sealed class NavexRuntime
                 if (!zone.Clear(from, [via, to], fly)) continue;
                 budget.Token.ThrowIfCancellationRequested();
                 if (epoch != Epoch()) throw new OperationCanceledException();
-                var first = await ReadRoute(avoidance.Start(from, via, mode, 0, zone, false, budget.Token)).ConfigureAwait(false);
+                var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, false, budget.Token)).ConfigureAwait(false);
                 if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
                 if (epoch != Epoch()) throw new OperationCanceledException();
-                var second = await ReadRoute(avoidance.Start(first.Ends[^1], to, mode, range, zone, false, budget.Token)).ConfigureAwait(false);
+                var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, false, budget.Token)).ConfigureAwait(false);
                 if (second.Ends.Length != 0 && zone.Clear(first.Ends[^1], second.Ends, fly))
                     return paths.Join(first, second, to, fly, range);
             }
@@ -157,7 +185,7 @@ internal sealed class NavexRuntime
             // A projected point is only a candidate. Ask Navex for a complete native
             // path from the original start, never append an unchecked straight segment.
             CheckScene();
-            var retry = await ReadRoute((Task)planAsync.Invoke(service, [from, candidate, groundMode, 0f, token])!)
+            var retry = await ReadRoute(planner.Start(from, candidate, groundMode, 0, null, false, token))
                 .ConfigureAwait(false);
             CheckScene();
             if (retry.Ends.Length == 0 || !Closer(retry.Ends[^1])) return partial;
@@ -180,9 +208,16 @@ internal sealed class NavexRuntime
     public Vector3 Position => position();
     public ulong Execute(Route? original, List<Vector3> points, bool fly, float tolerance, long epoch)
     {
-        object path = original == null
-            ? paths.Import(position(), points, fly, fly && diving(), tolerance)
+        var start = Position;
+        var path = original == null
+            ? paths.Import(start, points, fly, fly && diving(), tolerance, fly && NeedsLanding(points[^1], fly, 0))
             : paths.WithTolerance(original.Path, tolerance);
+        // Hybrid can return a short ground route even when the caller requested flight.
+        if (paths.IsGround(path) && flying() && !diving())
+        {
+            if (LandingBelow(start) is not { } touchdown) return 0;
+            path = paths.PrependLanding(path, start, touchdown);
+        }
         return paths.Execute(path, points[^1], epoch, execute);
     }
 

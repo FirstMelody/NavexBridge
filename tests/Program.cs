@@ -35,7 +35,7 @@ bool HasField(Type type, string name) => type.GetField(name, BindingFlags.Instan
 Check(HasField(dalamud.Require("Dalamud.Plugin.ExposedPlugin"), "<plugin>P") &&
       HasField(dalamud.Require("Dalamud.Plugin.Internal.Types.LocalPlugin"), "instance") &&
       HasField(nav.Require("Navex.Plugin"), "serviceProvider"), "plugin discovery fields");
-foreach (var prop in new[]{"IsDiving","IsRunning","Waypoints","CurrentPlanID"})
+foreach (var prop in new[]{"IsDiving","IsFlying","IsRunning","Waypoints","CurrentPlanID"})
     Check(Runtime("NavigationMoveExecutor").Property(prop).CanRead, "executor." + prop);
 Check(nav.Require("Navex.Game.GameWorldState").Property("ReferencePosition").PropertyType == typeof(Vector3), "player position binding");
 
@@ -72,11 +72,20 @@ Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real Dot
 var data = New(Runtime("NavDataStore"));
 var terrain = New(core.Require("Navex.Core.Data.GroundNavData"),null,mesh,0,0,null);
 var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
-var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,null,links);
+// One open flight region. Straight flight and hybrid approach paths need no graph search.
+var volume = New(core.Require("Navex.Core.Data.Flight.FlightVolume"),Vector3.Zero,1f,1f,
+    1,1,1,new int[1],Array.Empty<int>(),Array.Empty<ulong>());
+var airspace = New(core.Require("Navex.Core.Data.FlightNavData"),null,volume,null);
+var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,airspace,links);
 data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
 using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
 var planner = New(core.Require("Navex.Core.Query.Ground.GroundPlanner"));
-using var service = (IDisposable)New(Runtime("NavigationService"),data,planner,null,null,null,null,null,null,null,null);
+var flightPlanner = New(core.Require("Navex.Core.Query.Flight.FlightPlanner"));
+var groundQuery = New(core.Require("Navex.Core.Query.Ground.GroundSpatialQuery"));
+var flightQuery = New(core.Require("Navex.Core.Query.Flight.FlightSpatialQuery"));
+var hybridPlanner = New(core.Require("Navex.Core.Query.Hybrid.HybridPlanner"),planner,flightPlanner,groundQuery,flightQuery);
+using var service = (IDisposable)New(Runtime("NavigationService"),data,planner,flightPlanner,hybridPlanner,
+    groundQuery,flightQuery,null,null,null,null);
 var start = new Vector3(2,1,2);
 var end = new Vector3(7,1,7);
 var player = new Player { ReferencePosition = start };
@@ -96,7 +105,7 @@ void Stop()
     exec.IsRunning = false;
     exec.CurrentPlanID = 0;
 }
-var backend = new NavexRuntime(data,service,store,exec,player,Begin,Stop);
+var backend = new NavexRuntime(data,service,store,exec,player,new GameControl(),Begin,Stop);
 Check(backend.Floor(new(5,5.9f,5),true,0.2f)?.Y == 1, "floor below, ignoring closer overhead surface");
 Check(backend.Floor(new(5,6,5),true,0.2f)?.Y == 6, "exact floor");
 Check(backend.Floor(new(5,1024,5),true,0.2f)?.Y == 11, "highest floor");
@@ -184,15 +193,104 @@ edited.Insert(0,new(2,1,6));
 session.Tolerance = 0.4f;
 session.Move(edited,false);
 Check(log.Last().Contains("external") && session.Remaining.SequenceEqual(edited), "modified path kept exactly");
-object FirstStep() => ((System.Collections.IEnumerable)exec.Path!.GetType().Property("Steps").GetValue(exec.Path)!).Cast<object>().First();
+object[] ActiveSteps() => ((System.Collections.IEnumerable)exec.Path!.GetType().Property("Steps").GetValue(exec.Path)!).Cast<object>().ToArray();
+object FirstStep() => ActiveSteps()[0];
+string[] Actions() => ActiveSteps().Select(s => s.GetType().Property("Action").GetValue(s)!.ToString()!).ToArray();
 object Prop(string name) => FirstStep().GetType().Property(name).GetValue(FirstStep())!;
 Check((float)Prop("Tolerance") == 0.4f && Prop("Action").ToString() == "Walk", "external tolerance");
 session.Move([end],true);
-Check(Prop("Action").ToString()=="Fly","direct flight");
+Check(Actions().SequenceEqual(["Fly","Land"]), "direct flight to ground includes landing");
 exec.IsDiving = true;
 session.Move([end],true);
-Check(Prop("Action").ToString()=="DiveMove","direct dive");
+Check(Actions().SequenceEqual(["DiveMove"]),"direct dive");
 exec.IsDiving = false;
+session.Stop();
+var airborne = new Vector3(20,15,7);
+player.ReferencePosition = airborne;
+exec.IsFlying = true;
+var arriving = Finish(session.Plan(airborne + Vector3.UnitY * 0.2f,end,true,default));
+session.Stop();
+session.Move([..arriving.Skip(1)],true);
+var landing = ActiveSteps()[^1];
+Check(log.Last().Contains("native") && Actions().SequenceEqual(["Fly","Land"]) &&
+      session.Remaining[^1] == end && session.Remaining[^2].Y > end.Y &&
+      (float)landing.GetType().Property("Tolerance").GetValue(landing)! == 0,
+    "Questionable flight preserves native approach and must touch down despite follow tolerance");
+// Exercise Navex's real completion and steering rules without reading game memory.
+// InFlight=true short-circuits the executor's native GameControlService probe.
+using (context.EnterContextualReflection())
+{
+    var condition = DispatchProxy.Create(dalamud.Require("Dalamud.Plugin.Services.ICondition"),typeof(Proxy));
+    ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "InFlight";
+    var executorType = Runtime("NavigationMoveExecutor");
+    var executor = New(executorType,null,data,service,store,null,null,null,condition,null);
+    var justAbove = end + Vector3.UnitY * 0.1f;
+    object InvokeExecutor(string name, params object[] values) =>
+        executorType.GetMethod(name,BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(executor,values)!;
+    Check(!(bool)InvokeExecutor("IsStepReached",landing,justAbove,justAbove,true) &&
+          ((Vector3)InvokeExecutor("ResolveDriveTarget",landing,justAbove)).Y < end.Y,
+        "Navex keeps descending while airborne inside the normal arrival tolerance");
+}
+var hover = end + Vector3.UnitY * 2.6f;
+session.Move([hover,end],true);
+Check(Actions().SequenceEqual(["Fly","Land"]) && session.Remaining.SequenceEqual([hover,end]),
+    "edited flight restores the final descent without duplicating the endpoint");
+session.Move([..Finish(session.Plan(airborne,hover,true,default)).Skip(1)],true);
+Check(Actions().SequenceEqual(["Fly"]) && session.Remaining[^1] == hover, "intentional airborne endpoint stays in flight");
+session.Move([hover],true);
+Check(Actions().SequenceEqual(["Fly"]), "external hovering waypoint stays in flight");
+session.Move([..Finish(session.Plan(airborne,end,true,default,3)).Skip(1)],true);
+Check(Actions().SequenceEqual(["Fly"]), "explicit flight range does not force landing");
+session.Move([..Finish(session.Plan(airborne,end with { Y = 11 },true,default)).Skip(1)],true);
+Check(Actions().SequenceEqual(["Fly"]), "unreachable floor does not trigger landing");
+Check(Finish(session.Plan(airborne,end,false,default)).Count == 0, "no ground path from midair without a floor");
+player.ReferencePosition = start with { Y = 12 };
+Check(Finish(session.Plan(player.ReferencePosition,end,false,default)).Count == 0,
+    "do not descend through an unreachable upper floor");
+player.ReferencePosition = start with { Y = 4 };
+var walking = Finish(session.Plan(player.ReferencePosition,end,false,default));
+session.Move([..walking.Skip(1)],false);
+Check(log.Last().Contains("native") && Actions().SequenceEqual(["Land","Walk"]) &&
+      session.Remaining.SequenceEqual([start,end]), "land below, not on the overhead floor, before native walking");
+session.Move([end],false);
+Check(Actions().SequenceEqual(["Land","Walk"]), "edited ground route lands first");
+player.ReferencePosition = start with { Y = 2 };
+var shortFlight = Finish(session.Plan(player.ReferencePosition,end,true,default));
+session.Move([..shortFlight.Skip(1)],true);
+Check(Actions().SequenceEqual(["Land","Walk"]), "short hybrid ground fallback lands first");
+session.Stop();
+ulong UnexpectedMove(Vector3 _, int mode, float range) => throw new Exception("landing bypassed");
+void FinishSimple()
+{
+    if (!SpinWait.SpinUntil(() => { session.Tick(); return !session.SimplePending; },5000)) throw new TimeoutException();
+}
+Check(session.Simple(end,false,0,UnexpectedMove) && session.SimplePending, "airborne SimpleMove starts landing plan");
+session.MovementAllowed = false;
+FinishSimple();
+Check(session.Running && !exec.MovementAllowed && Actions().SequenceEqual(["Land","Walk"]),
+    "SimpleMove lands before walking and respects pause");
+session.MovementAllowed = true;
+player.ReferencePosition = airborne;
+Check(session.Simple(end,true,0,UnexpectedMove) && session.PendingCount == 1, "SimpleMove exact flight plans approach");
+FinishSimple();
+Check(session.Running && Actions().SequenceEqual(["Fly","Land"]), "SimpleMove flight touches down");
+session.Simple(end,true,0,UnexpectedMove);
+session.CancelAll();
+session.Tick();
+Check(!session.SimplePending && !session.Running && exec.CurrentPlanID == 0, "cancel pending SimpleMove landing");
+session.Simple(end,true,0,UnexpectedMove);
+session.Stop();
+session.Tick();
+Check(!session.SimplePending && exec.CurrentPlanID == 0, "Path.Stop prevents a late landing");
+session.Simple(end,true,0,UnexpectedMove);
+exec.CurrentPlanID = 9999;
+session.Tick();
+Check(!session.SimplePending && exec.CurrentPlanID == 9999, "landing cannot replace another plugin's new move");
+Stop();
+exec.IsFlying = false;
+player.ReferencePosition = start;
+session.Move([end],false);
+Check(Actions().SequenceEqual(["Walk"]), "no landing after touchdown");
 exec.CurrentPlanID = 9999;
 session.Stop();
 Check(exec.CurrentPlanID == 9999 && !session.Running,"do not stop another plugin's plan");
@@ -316,9 +414,10 @@ var controls = new NavexControls(config,new MainWindow(),new FlagWorld()) { Auto
 Check(controls.AutoLoad && controls.Dtr && controls.Window && config.Saves == 2, "window, DTR and autoload");
 Check(controls.Flag() == new Vector2(5,3), "flag marker binding");
 var stale = session.Plan(start,end,false,default);
+session.Simple(end,true,0,UnexpectedMove);
 data.GetType().Method("Clear").Invoke(data,null);
 session.Tick();
-Check(stale.IsCanceled && !session.Running && backend.Floor(start,true,1)==null,"scene invalidation");
+Check(stale.IsCanceled && !session.SimplePending && !session.Running && backend.Floor(start,true,1)==null,"scene invalidation");
 var staleId = new PathCodec(store).Execute(exec.Path!,end,backend.Epoch()-1,_ => throw new Exception("stale execution"));
 Check(staleId == 0, "reject external route on epoch mismatch");
 IpcChecks.Run(Check);
@@ -337,9 +436,15 @@ sealed class FlagWorld
 {
     public bool TryGetFlagMarker(out FlagMarker marker) { marker = new(new(5,3)); return true; }
 }
-sealed class Player { public Vector3 ReferencePosition { get; init; } }
+sealed class Player { public Vector3 ReferencePosition { get; set; } }
+sealed class GameControl
+{
+    public bool IsFlightZoneAllowed() => true;
+    public bool IsDiveUnlocked() => true;
+}
 sealed class Executor
 {
+    public bool IsFlying { get; set; }
     public bool MovementAllowed { get; set; } = true;
     public bool IsDiving { get; set; }
     public ulong CurrentPlanID { get; set; }

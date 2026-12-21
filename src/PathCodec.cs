@@ -11,7 +11,7 @@ internal sealed class PathCodec
     private readonly MethodInfo create, complete;
     private readonly Type stepType;
     private readonly ConstructorInfo stepCtor, pathCtor;
-    private readonly object walk, fly, dive, groundMode, flightMode, success;
+    private readonly object walk, fly, dive, land, groundMode, flightMode, success;
     private readonly PropertyInfo succeeded, steps, end;
     private readonly Action<ulong> release;
 
@@ -33,6 +33,7 @@ internal sealed class PathCodec
         walk = Enum.Parse(action, "Walk");
         fly = Enum.Parse(action, "Fly");
         dive = Enum.Parse(action, "DiveMove");
+        land = Enum.Parse(action, "Land");
         success = Enum.Parse(status, "Complete");
         groundMode = Enum.Parse(mode, "Ground");
         flightMode = Enum.Parse(mode, "Flight");
@@ -104,15 +105,42 @@ internal sealed class PathCodec
             Read("FinalDestination"), Read("DestinationTolerance"), adjusted]);
     }
 
-    public object Import(Vector3 start, List<Vector3> points, bool flying, bool diving, float tolerance)
+    public bool IsGround(object path) => groundMode.Equals(path.GetType().Property("RequestedMode").GetValue(path));
+
+    public Route NoLanding(Vector3 to, float range)
     {
-        var array = Array.CreateInstance(stepType, points.Count);
+        var failed = pathCtor.DeclaringType!.GetMethod("Failed")!.Invoke(null, [groundMode, to, range])!;
+        return new(failed, [], "No reachable landing surface below the player");
+    }
+
+    public object PrependLanding(object path, Vector3 start, Vector3 touchdown)
+    {
+        var source = ((IEnumerable)steps.GetValue(path)!).Cast<object>().ToArray();
+        var array = Array.CreateInstance(stepType, source.Length + 1);
+        array.SetValue(stepCtor.Invoke([land, start, touchdown, 0f, 0]), 0);
+        for (int i = 0; i < source.Length; i++) array.SetValue(source[i], i + 1);
+        object Read(string key) => path.GetType().Property(key).GetValue(path)!;
+        return pathCtor.Invoke([Read("Status"), groundMode, Read("RequestedDestination"),
+            Read("FinalDestination"), Read("DestinationTolerance"), array]);
+    }
+
+    public object Import(Vector3 start, List<Vector3> points, bool flying, bool diving, float tolerance,
+        bool landAtEnd = false)
+    {
+        // Edited hybrid routes may already contain an approach directly above
+        // the endpoint. Restore that last descent instead of flying into the floor.
+        var descent = landAtEnd && points.Count > 1 && points[^2].Y > points[^1].Y &&
+            points[^2].X == points[^1].X && points[^2].Z == points[^1].Z;
+        var count = descent ? points.Count - 1 : points.Count;
+        var array = Array.CreateInstance(stepType, count + (landAtEnd ? 1 : 0));
         var action = flying ? (diving ? dive : fly) : walk;
-        for (var i = 0; i < points.Count; ++i)
+        for (var i = 0; i < count; ++i)
         {
             array.SetValue(stepCtor.Invoke([action, start, points[i], tolerance, 0]), i);
             start = points[i];
         }
+        // A positive final Land tolerance lets Navex report arrival while still flying.
+        if (landAtEnd) array.SetValue(stepCtor.Invoke([land, start, points[^1], 0f, 0]), count);
         return pathCtor.Invoke([success, flying ? flightMode : groundMode, points[^1], points[^1], tolerance, array]);
     }
 

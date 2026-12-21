@@ -51,14 +51,16 @@ internal readonly record struct AvoidZone(Vector3 Center, float Radius)
     }
 }
 
-internal sealed class AvoidancePlanner(object service)
+// Use explicit requests for mesh and volume queries. Navex 0.9.5 PlanAsync also
+// reads live player state, even for a ground retry running on a worker thread.
+internal sealed class RoutePlanner(object service, object control)
 {
     private readonly Type constraint = service.GetType().MethodForRequest("PlanGroundAsync")
         .GetParameters()[0].ParameterType.Assembly.Require("Navex.Core.Query.AvoidanceConstraint");
 
-    public Task Start(Vector3 from, Vector3 to, object mode, float range, AvoidZone zone, bool diving, CancellationToken token)
+    public Task Start(Vector3 from, Vector3 to, object mode, float range, AvoidZone? zone, bool diving, CancellationToken token)
     {
-        var avoid = Activator.CreateInstance(constraint, zone.Center, zone.Radius);
+        var avoid = zone is { } z ? Activator.CreateInstance(constraint, z.Center, z.Radius) : null;
         var method = service.GetType().MethodForRequest($"Plan{mode}Async");
         var requestType = method.GetParameters()[0].ParameterType;
         object?[] args;
@@ -67,7 +69,6 @@ internal sealed class AvoidancePlanner(object service)
             case "Ground": args = [from, to, range, avoid, 0u]; break;
             case "Flight": args = [from, to, range, avoid]; break;
             case "Hybrid":
-                var control = ReflectionAccess.Field(service, "gameControl");
                 args = [from, to, control.GetType().Method("IsFlightZoneAllowed").Invoke(control, null),
                         range, avoid, 0u, control.GetType().Method("IsDiveUnlocked").Invoke(control, null), diving];
                 break;

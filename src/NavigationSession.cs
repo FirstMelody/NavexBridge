@@ -8,11 +8,13 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     private sealed record Pending(Vector3 From, bool Fly, CancellationTokenSource Cancel,
         Task<Route> Worker, TaskCompletionSource<List<Vector3>> Completion);
     private sealed record Candidate(Vector3 From, bool Fly, Route Route, long Created);
+    private sealed record SimplePlan(bool Fly, CancellationTokenSource Cancel, Task<Route> Worker);
 
     private sealed record Queued(Vector3 From, Vector3 To, bool Fly, CancellationToken Token, float Range,
         AvoidZone? Avoid, TaskCompletionSource<List<Vector3>> Completion);
     private readonly Queue<Queued> queue = [];
     private Pending? pending;
+    private SimplePlan? landingPlan;
     private bool movementAllowed = true;
     private readonly List<Candidate> cache = [];
     private long epoch = nav.Epoch();
@@ -21,7 +23,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     private float tolerance = 0.25f;
 
     public bool Running => nav.Running(active);
-    public bool SimplePending => simple && nav.Owns(active) && !nav.Running(active);
+    public bool SimplePending => landingPlan != null || (simple && nav.Owns(active) && !nav.Running(active));
     public List<Vector3> Remaining => nav.Remaining(active);
     public int PendingCount => queue.Count + (pending == null ? 0 : 1) + (SimplePending ? 1 : 0);
     public int QueuedCount => queue.Count;
@@ -78,6 +80,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     public void Tick()
     {
         CheckScene();
+        if (landingPlan is { } plan) UpdateLandingPlan(plan);
         cache.RemoveAll(c => Environment.TickCount64 - c.Created > 30000);
         if (pending is { Worker.IsCompleted: true } request)
         {
@@ -123,6 +126,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
         foreach (var c in matches) cache.Remove(c);
         var id = nav.Execute(original, points, fly, tolerance, epoch);
         if (id == 0) throw new InvalidOperationException("Navex rejected the movement plan");
+        CancelLandingPlan();
         active = id;
         if (!movementAllowed) nav.MovementAllowed = false;
         simple = false;
@@ -133,6 +137,16 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     {
         CheckScene();
         if (SimplePending || !Finite(to) || !float.IsFinite(range) || range < 0) return false;
+        // Move.To applies a nonzero default tolerance and cannot prepend Land
+        // to a walking plan. Use the same exact paths as Path.MoveTo for transitions.
+        if (nav.NeedsLanding(to, fly, range))
+        {
+            if (nav.CurrentId != 0 && !nav.Owns(active)) return false;
+            Stop();
+            var cancel = new CancellationTokenSource();
+            landingPlan = new(fly, cancel, nav.Plan(nav.Position, to, fly, range, cancel.Token));
+            return true;
+        }
         var id = move(to, nav.Mode(to, fly), range);
         if (id == 0) return false;
         active = id;
@@ -143,10 +157,41 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
 
     public void Stop()
     {
+        CancelLandingPlan();
         nav.Stop(active);
         active = 0;
         simple = false;
         // A completed query may still be about to execute (Stop -> MoveTo).
+    }
+
+    private void UpdateLandingPlan(SimplePlan plan)
+    {
+        if (nav.CurrentId != 0) { CancelLandingPlan(); return; }
+        if (!plan.Worker.IsCompleted) return;
+        landingPlan = null;
+        plan.Cancel.Dispose();
+        if (plan.Worker.IsFaulted) trace(plan.Worker.Exception!.GetBaseException().Message);
+        if (!plan.Worker.IsCompletedSuccessfully) return;
+        var route = plan.Worker.Result;
+        if (route.Diagnostic != null) trace(route.Diagnostic);
+        if (route.Ends.Length == 0) return;
+        active = nav.Execute(route, [.. route.Ends], plan.Fly, tolerance, epoch);
+        if (active != 0 && !movementAllowed) nav.MovementAllowed = false;
+    }
+
+    private void CancelLandingPlan()
+    {
+        if (landingPlan is not { } plan) return;
+        landingPlan = null;
+        CancelWorker(plan.Worker, plan.Cancel);
+    }
+
+    private void CancelWorker(Task<Route> worker, CancellationTokenSource cancel)
+    {
+        _ = worker.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        try { cancel.Cancel(); }
+        catch (AggregateException ex) { trace(ex.Message); }
+        cancel.Dispose();
     }
 
     public void CancelAll()
@@ -162,16 +207,14 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
         {
             pending = null;
             request.Completion.TrySetCanceled();
-            _ = request.Worker.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            try { request.Cancel.Cancel(); }
-            catch (AggregateException ex) { trace(ex.Message); }
-            request.Cancel.Dispose();
+            CancelWorker(request.Worker, request.Cancel);
         }
         cache.Clear();
     }
 
     public void Reset(bool stop)
     {
+        CancelLandingPlan();
         CancelQueries();
         if (stop) Stop();
         active = 0;
