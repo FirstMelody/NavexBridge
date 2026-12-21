@@ -31,15 +31,29 @@ jobs:
           }
           Set-Location $env:RUNNER_TEMP
           Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-17-03/latest.7z' 'dalamud.7z' 'B33C3AC1F64B77B21256242F9891F264C95A3056D3B6577E8357D695A70DC47D'
-          Get-ReferenceArchive 'https://github.com/AtmoOmen/Navex/releases/download/0.9.2.0/latest.zip' 'navex.zip' 'DFEA8291A9FB1F3D78156C0726D5A3730F96190BFD06AF8C50750CD50109115A'
+          $versions = @{
+            '1.0.0.0' = '91EAA82A7A13753971BA1D8E9746CDECE4151883F6FB8EDF1A4F2AA3151F4A28'
+            '0.9.5.0' = '5B053BD67E4D901D4023AFC3462448773110BF883F597FD64BF53DB5D3931FA2'
+            '0.9.4.0' = 'B02A192DDD73D0FDC8FC56C0E98DC732C396BF42A75749E227AAC1F8363F4876'
+            '0.9.3.0' = '9F2F0170EC869FD06C896772E6455E46D4841D38DBDFC0C7611FDBE28D556875'
+            '0.9.2.0' = 'DFEA8291A9FB1F3D78156C0726D5A3730F96190BFD06AF8C50750CD50109115A'
+          }
+          foreach ($v in $versions.Keys) {
+            Get-ReferenceArchive "https://github.com/AtmoOmen/Navex/releases/download/$v/latest.zip" "navex-$v.zip" $versions[$v]
+            Expand-Archive "navex-$v.zip" "navex-$v"
+          }
           New-Item -ItemType Directory -Path dalamud
           tar.exe -xf dalamud.7z -C dalamud
           if ($LASTEXITCODE) { throw 'Dalamud extraction failed' }
-          Expand-Archive navex.zip navex
       - name: Build, test and package
         shell: pwsh
         run: |
-          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex" -DalamudDir "$env:RUNNER_TEMP/dalamud"
+          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.0.0" -DalamudDir "$env:RUNNER_TEMP/dalamud"
+          foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-0.*') {
+            Write-Host "Testing $($legacy.Name)"
+            dotnet tests/bin/Release/net10.0-windows/NavexBridge.Tests.dll $legacy.FullName "$env:RUNNER_TEMP/dalamud"
+            if ($LASTEXITCODE) { throw "Integration tests failed for $($legacy.Name)" }
+          }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NavexBridge

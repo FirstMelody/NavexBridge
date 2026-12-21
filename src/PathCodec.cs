@@ -105,7 +105,15 @@ internal sealed class PathCodec
             Read("FinalDestination"), Read("DestinationTolerance"), adjusted]);
     }
 
-    public bool IsGround(object path) => groundMode.Equals(path.GetType().Property("RequestedMode").GetValue(path));
+    public bool IsGround(object path)
+    {
+        var mode = path.GetType().Property("RequestedMode").GetValue(path);
+        if (groundMode.Equals(mode)) return true;
+        // Navex 1.0 keeps RequestedMode=Hybrid even after falling back to walking.
+        if (mode?.ToString() != "Hybrid") return false;
+        var first = ((IEnumerable)steps.GetValue(path)!).Cast<object>().FirstOrDefault();
+        return first != null && stepType.Property("Action").GetValue(first)?.ToString() is "Walk" or "Jump" or "Drop";
+    }
 
     public Route NoLanding(Vector3 to, float range)
     {

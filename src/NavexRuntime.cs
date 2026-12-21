@@ -43,7 +43,7 @@ internal sealed class NavexRuntime
         return new(Get("Runtime.NavDataStore"), Get("Runtime.NavigationService"), Get("Runtime.NavigationPlanStore"),
             Get("Runtime.NavigationMoveExecutor"), Get("Game.GameWorldState"), Get("Game.GameControlService"),
             pi.GetIpcSubscriber<ulong, bool>("Navex.Move.Execute").InvokeFunc,
-            pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction)
+            pi.GetIpcSubscriber<object>("Navex.Move.Stop").InvokeAction, provider.GetService)
         {
             Controls = new(Get("Hosting.PluginConfigStore"), Get("UI.Windows.MainWindow"), Get("Game.GameWorldState")),
             // A reload can replace LocalPlugin.instance between two consecutive framework updates.
@@ -52,7 +52,7 @@ internal sealed class NavexRuntime
     }
 
     internal NavexRuntime(object data, object service, object store, object executor, object world, object control,
-        Func<ulong, bool> execute, Action stop)
+        Func<ulong, bool> execute, Action stop, Func<Type, object?> resolve)
     {
         this.service = service;
         this.execute = execute;
@@ -64,13 +64,18 @@ internal sealed class NavexRuntime
         floor = new(mesh.PropertyType, ground.PropertyType.Assembly);
         paths = new(store);
         position = world.Getter<Vector3>("ReferencePosition");
-        diving = executor.Getter<bool>("IsDiving");
-        flying = executor.Getter<bool>("IsFlying");
+        // 1.0 moved the condition + movement-state checks into GameControlService.
+        Func<bool> State(string name) => executor.GetType().GetProperty(name,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) is { } property
+            ? property.GetMethod!.CreateDelegate<Func<bool>>(executor)
+            : control.GetType().Method(name).CreateDelegate<Func<bool>>(control);
+        diving = State("IsDiving");
+        flying = State("IsFlying");
         currentId = executor.Getter<ulong>("CurrentPlanID");
         running = executor.Getter<bool>("IsRunning");
         allowed = executor.Getter<bool>("MovementAllowed");
         setAllowed = executor.GetType().Property("MovementAllowed").SetMethod!.CreateDelegate<Action<bool>>(executor);
-        planner = new(service, control);
+        planner = new(service, control, resolve);
         remaining = executor.Getter<List<Vector3>>("Waypoints");
         underwater = service.GetType().Method("IsUnderWater", typeof(Vector3)).CreateDelegate<Func<Vector3, bool>>(service);
         onGround = service.GetType().Method("IsPointOnGroundMesh", typeof(Vector3), typeof(float))
@@ -107,10 +112,12 @@ internal sealed class NavexRuntime
     // mid-air (Questionable also offsets some destinations for its own LandTask).
     private bool GroundTarget(Vector3 to, float range) => range == 0 && onGround(to, 2f);
 
-    public bool NeedsLanding(Vector3 to, bool fly, float range) => !diving() &&
-        (fly ? !underwater(to) && GroundTarget(to, range) : flying());
+    // In 1.0 even Move.To(Flight) adds Land and discards the approach radius near a floor.
+    public bool NeedsExplicitPlan(Vector3 to, bool fly, float range) => !diving() &&
+        (fly ? (range == 0 || planner.Unified) && !underwater(to) && onGround(to, 2f) : flying());
 
-    public int Mode(Vector3 to, bool fly) => !fly ? 1 : diving() || underwater(to) ? 0 : 2;
+    public int Mode(Vector3 to, bool fly) =>
+        Convert.ToInt32(!fly ? groundMode : diving() || underwater(to) ? hybridMode : flightMode);
     public ulong CurrentId => currentId();
 
     private Vector3? LandingBelow(Vector3 start)
@@ -123,19 +130,22 @@ internal sealed class NavexRuntime
 
     public async Task<Route> Plan(Vector3 from, Vector3 to, bool fly, float range, CancellationToken token, AvoidZone? avoid = null)
     {
-        var dive = fly && (diving() || underwater(from) || underwater(to));
+        var inDive = diving();
+        var inFlight = flying();
+        var nearPlayer = Vector3.DistanceSquared(from, Position) <= 4;
+        var dive = fly && (inDive || underwater(from) || underwater(to));
         var land = fly && !dive && GroundTarget(to, range);
         object mode = !fly ? groundMode : dive || land ? hybridMode : flightMode;
         var epoch = Epoch();
-        if (!fly && flying() && !diving() && Vector3.DistanceSquared(from, Position) <= 4)
+        if (!fly && inFlight && !inDive && nearPlayer)
         {
             if (LandingBelow(from) is not { } touchdown) return paths.NoLanding(to, range);
             from = touchdown;
         }
         if (avoid is not { Radius: > 0 } zone)
         {
-            var task = dive ? (Task)planAsync.Invoke(service, [from, to, mode, range, token])!
-                : planner.Start(from, to, mode, range, null, false, token);
+            var task = dive && !planner.Unified ? (Task)planAsync.Invoke(service, [from, to, mode, range, token])!
+                : planner.Start(from, to, mode, range, null, token, nearPlayer ? inDive : null, nearPlayer ? inFlight : null);
             var route = await ReadRoute(task, !fly && range == 0 ? from : null).ConfigureAwait(false);
             if (!route.IsPartial) return route;
             return await RefineGround(route, from, to, epoch, token).ConfigureAwait(false);
@@ -144,7 +154,8 @@ internal sealed class NavexRuntime
         // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
-        var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, diving(), budget.Token)).ConfigureAwait(false);
+        var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, budget.Token,
+            nearPlayer ? inDive : null, nearPlayer ? inFlight : null)).ConfigureAwait(false);
         if (zone.Clear(from, direct.Ends, fly)) return direct;
         // Hybrid planning uses live game state. Only retry pure mesh / volume searches off-thread.
         if (!Equals(mode, hybridMode))
@@ -154,10 +165,10 @@ internal sealed class NavexRuntime
                 if (!zone.Clear(from, [via, to], fly)) continue;
                 budget.Token.ThrowIfCancellationRequested();
                 if (epoch != Epoch()) throw new OperationCanceledException();
-                var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, false, budget.Token)).ConfigureAwait(false);
+                var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, budget.Token)).ConfigureAwait(false);
                 if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
                 if (epoch != Epoch()) throw new OperationCanceledException();
-                var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, false, budget.Token)).ConfigureAwait(false);
+                var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, budget.Token)).ConfigureAwait(false);
                 if (second.Ends.Length != 0 && zone.Clear(first.Ends[^1], second.Ends, fly))
                     return paths.Join(first, second, to, fly, range);
             }
@@ -185,7 +196,7 @@ internal sealed class NavexRuntime
             // A projected point is only a candidate. Ask Navex for a complete native
             // path from the original start, never append an unchecked straight segment.
             CheckScene();
-            var retry = await ReadRoute(planner.Start(from, candidate, groundMode, 0, null, false, token))
+            var retry = await ReadRoute(planner.Start(from, candidate, groundMode, 0, null, token))
                 .ConfigureAwait(false);
             CheckScene();
             if (retry.Ends.Length == 0 || !Closer(retry.Ends[^1])) return partial;
@@ -210,7 +221,7 @@ internal sealed class NavexRuntime
     {
         var start = Position;
         var path = original == null
-            ? paths.Import(start, points, fly, fly && diving(), tolerance, fly && NeedsLanding(points[^1], fly, 0))
+            ? paths.Import(start, points, fly, fly && diving(), tolerance, fly && NeedsExplicitPlan(points[^1], fly, 0))
             : paths.WithTolerance(original.Path, tolerance);
         // Hybrid can return a short ground route even when the caller requested flight.
         if (paths.IsGround(path) && flying() && !diving())

@@ -139,7 +139,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
         if (SimplePending || !Finite(to) || !float.IsFinite(range) || range < 0) return false;
         // Move.To applies a nonzero default tolerance and cannot prepend Land
         // to a walking plan. Use the same exact paths as Path.MoveTo for transitions.
-        if (nav.NeedsLanding(to, fly, range))
+        if (nav.NeedsExplicitPlan(to, fly, range))
         {
             if (nav.CurrentId != 0 && !nav.Owns(active)) return false;
             Stop();

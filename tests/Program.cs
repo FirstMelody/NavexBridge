@@ -35,9 +35,23 @@ bool HasField(Type type, string name) => type.GetField(name, BindingFlags.Instan
 Check(HasField(dalamud.Require("Dalamud.Plugin.ExposedPlugin"), "<plugin>P") &&
       HasField(dalamud.Require("Dalamud.Plugin.Internal.Types.LocalPlugin"), "instance") &&
       HasField(nav.Require("Navex.Plugin"), "serviceProvider"), "plugin discovery fields");
-foreach (var prop in new[]{"IsDiving","IsFlying","IsRunning","Waypoints","CurrentPlanID"})
+var unified = Runtime("NavigationService").GetMethod("PlanGroundAsync") == null;
+foreach (var prop in new[]{"IsRunning","Waypoints","CurrentPlanID","MovementAllowed"})
     Check(Runtime("NavigationMoveExecutor").Property(prop).CanRead, "executor." + prop);
+var controlType = nav.Require("Navex.Game.GameControlService");
+foreach (var name in new[]{"IsDiving","IsFlying"})
+    Check(unified ? controlType.Method(name).ReturnType == typeof(bool)
+                  : Runtime("NavigationMoveExecutor").Property(name).PropertyType == typeof(bool), "player state " + name);
 Check(nav.Require("Navex.Game.GameWorldState").Property("ReferencePosition").PropertyType == typeof(Vector3), "player position binding");
+var marker = nav.Require("Navex.Game.GameWorldState").GetMethod("TryGetFlagMarker")!.GetParameters()[0];
+Check(marker.IsOut && marker.ParameterType.GetElementType()!.Property("Position").PropertyType == typeof(Vector2),
+    "world flag position");
+var configType = nav.Require("Navex.Hosting.PluginConfigStore");
+foreach (var property in new[]{"AutoLoadNavmesh","EnableDTR"})
+    Check(configType.Property("Current").PropertyType.Property(property) is { CanRead: true, CanWrite: true } p &&
+          p.PropertyType == typeof(bool), property + " setting");
+Check(configType.Method("Save").ReturnType == typeof(void) &&
+    nav.Require("Navex.UI.Windows.MainWindow").Property("IsOpen") is { CanRead: true, CanWrite: true }, "save and window bindings");
 
 // Three stacked walkable surfaces, with the top one marked unreachable.
 var pars = New(Detour("DtNavMeshCreateParams"));
@@ -84,8 +98,9 @@ var flightPlanner = New(core.Require("Navex.Core.Query.Flight.FlightPlanner"));
 var groundQuery = New(core.Require("Navex.Core.Query.Ground.GroundSpatialQuery"));
 var flightQuery = New(core.Require("Navex.Core.Query.Flight.FlightSpatialQuery"));
 var hybridPlanner = New(core.Require("Navex.Core.Query.Hybrid.HybridPlanner"),planner,flightPlanner,groundQuery,flightQuery);
-using var service = (IDisposable)New(Runtime("NavigationService"),data,planner,flightPlanner,hybridPlanner,
-    groundQuery,flightQuery,null,null,null,null);
+using var service = (IDisposable)(unified
+    ? New(Runtime("NavigationService"),data,hybridPlanner,groundQuery,flightQuery,null,null,null,null)
+    : New(Runtime("NavigationService"),data,planner,flightPlanner,hybridPlanner,groundQuery,flightQuery,null,null,null,null));
 var start = new Vector3(2,1,2);
 var end = new Vector3(7,1,7);
 var player = new Player { ReferencePosition = start };
@@ -105,7 +120,12 @@ void Stop()
     exec.IsRunning = false;
     exec.CurrentPlanID = 0;
 }
-var backend = new NavexRuntime(data,service,store,exec,player,new GameControl(),Begin,Stop);
+object? Resolve(Type type) => new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType);
+var control = new GameControl(exec);
+var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop,Resolve);
+Check(backend.Mode(end,false) == 1 && backend.Mode(end,true) == 2, "Move.To ground and flight modes");
+using (context.EnterContextualReflection())
+    IpcChecks.Run(Check,nav,dalamud,data,service,store,backend);
 Check(backend.Floor(new(5,5.9f,5),true,0.2f)?.Y == 1, "floor below, ignoring closer overhead surface");
 Check(backend.Floor(new(5,6,5),true,0.2f)?.Y == 6, "exact floor");
 Check(backend.Floor(new(5,1024,5),true,0.2f)?.Y == 11, "highest floor");
@@ -120,7 +140,7 @@ List<Vector3> Finish(Task<List<Vector3>> task)
 }
 using var cts = new CancellationTokenSource();
 var path = Finish(session.Plan(start,end,false,cts.Token));
-Check(path.Count >= 2 && path[0] == start && Vector3.Distance(path[^1],end)<0.01f, "Navex PlanAsync and Questionable start");
+Check(path.Count >= 2 && path[0] == start && Vector3.Distance(path[^1],end)<0.01f, "Navex planning and Questionable start");
 session.Stop();
 session.Move([..path.Skip(1)],false);
 cts.Cancel();
@@ -223,7 +243,16 @@ using (context.EnterContextualReflection())
     var condition = DispatchProxy.Create(dalamud.Require("Dalamud.Plugin.Services.ICondition"),typeof(Proxy));
     ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "InFlight";
     var executorType = Runtime("NavigationMoveExecutor");
-    var executor = New(executorType,null,data,service,store,null,null,null,condition,null);
+    var gameControl = unified ? New(controlType,condition) : null;
+    var executor = New(executorType,null,data,service,store,null,gameControl,null,condition,null);
+    if (unified)
+    {
+        var real = new NavexRuntime(data,service,store,executor,player,gameControl!,Begin,Stop,Resolve);
+        Check(real.CurrentId == 0 && real.MovementAllowed, "bind real executor and GameControlService");
+        ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "Diving";
+        Check(real.Mode(end,true) == 0, "diving state from real GameControlService");
+        ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "InFlight";
+    }
     var justAbove = end + Vector3.UnitY * 0.1f;
     object InvokeExecutor(string name, params object[] values) =>
         executorType.GetMethod(name,BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(executor,values)!;
@@ -232,6 +261,13 @@ using (context.EnterContextualReflection())
         "Navex keeps descending while airborne inside the normal arrival tolerance");
 }
 var hover = end + Vector3.UnitY * 2.6f;
+if (unified)
+{
+    var remote = Finish(session.Plan(new Vector3(18,12,8),end,true,default,0,new AvoidZone(new(50,50,50),1)));
+    Check(remote.Count >= 3 && remote[^1] == end, "remote hybrid avoidance query infers start state");
+    var avoidedFlight = Finish(session.Plan(airborne,hover,true,default,0,new AvoidZone(new(50,50,50),1)));
+    Check(avoidedFlight.Count >= 2 && avoidedFlight[^1] == hover, "pure flight avoidance query");
+}
 session.Move([hover,end],true);
 Check(Actions().SequenceEqual(["Fly","Land"]) && session.Remaining.SequenceEqual([hover,end]),
     "edited flight restores the final descent without duplicating the endpoint");
@@ -257,7 +293,15 @@ Check(Actions().SequenceEqual(["Land","Walk"]), "edited ground route lands first
 player.ReferencePosition = start with { Y = 2 };
 var shortFlight = Finish(session.Plan(player.ReferencePosition,end,true,default));
 session.Move([..shortFlight.Skip(1)],true);
-Check(Actions().SequenceEqual(["Land","Walk"]), "short hybrid ground fallback lands first");
+Check(Actions().SequenceEqual(unified ? ["Fly","Land"] : ["Land","Walk"]), "short hybrid route lands before completion");
+if (unified)
+{
+    control.AllowFlight = false;
+    var fallbackWalk = Finish(session.Plan(player.ReferencePosition,end,true,default));
+    session.Move([..fallbackWalk.Skip(1)],true);
+    Check(Actions().SequenceEqual(["Land","Walk"]), "1.0 hybrid walking fallback lands first");
+    control.AllowFlight = true;
+}
 session.Stop();
 ulong UnexpectedMove(Vector3 _, int mode, float range) => throw new Exception("landing bypassed");
 void FinishSimple()
@@ -274,6 +318,12 @@ player.ReferencePosition = airborne;
 Check(session.Simple(end,true,0,UnexpectedMove) && session.PendingCount == 1, "SimpleMove exact flight plans approach");
 FinishSimple();
 Check(session.Running && Actions().SequenceEqual(["Fly","Land"]), "SimpleMove flight touches down");
+if (unified)
+{
+    Check(session.Simple(end,true,3,UnexpectedMove), "1.0 simple flight with radius uses the flight planner");
+    FinishSimple();
+    Check(session.Running && Actions().SequenceEqual(["Fly"]), "1.0 simple flight with radius skips landing");
+}
 session.Simple(end,true,0,UnexpectedMove);
 session.CancelAll();
 session.Tick();
@@ -420,7 +470,18 @@ session.Tick();
 Check(stale.IsCanceled && !session.SimplePending && !session.Running && backend.Floor(start,true,1)==null,"scene invalidation");
 var staleId = new PathCodec(store).Execute(exec.Path!,end,backend.Epoch()-1,_ => throw new Exception("stale execution"));
 Check(staleId == 0, "reject external route on epoch mismatch");
-IpcChecks.Run(Check);
+if (unified)
+{
+    var diveLayer = New(core.Require("Navex.Core.Data.Ground.DiveLayerData"),0f,0f,12f,1,1,new[]{6f},new[]{5f});
+    var water = New(terrain.GetType(),null,mesh,0,0,diveLayer);
+    data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"water",water,airspace,links)]);
+    exec.IsDiving = true;
+    player.ReferencePosition = start;
+    var dive = Finish(session.Plan(start,end,true,default));
+    session.Move([..dive.Skip(1)],true);
+    Check(log.Last().Contains("native") && Actions().SequenceEqual(["DiveMove"]), "1.0 underwater hybrid path");
+    session.Stop();
+}
 Console.WriteLine($"{passed} passed");
 
 sealed class ConfigStore
@@ -437,9 +498,12 @@ sealed class FlagWorld
     public bool TryGetFlagMarker(out FlagMarker marker) { marker = new(new(5,3)); return true; }
 }
 sealed class Player { public Vector3 ReferencePosition { get; set; } }
-sealed class GameControl
+sealed class GameControl(Executor executor)
 {
-    public bool IsFlightZoneAllowed() => true;
+    public bool IsDiving() => executor.IsDiving;
+    public bool IsFlying() => executor.IsFlying;
+    public bool AllowFlight { get; set; } = true;
+    public bool IsFlightZoneAllowed() => AllowFlight;
     public bool IsDiveUnlocked() => true;
 }
 sealed class Executor

@@ -6,7 +6,8 @@ using NavexBridge;
 
 internal static class IpcChecks
 {
-    public static void Run(Action<bool, string> check)
+    public static void Run(Action<bool, string> check, Assembly nav, Assembly dalamud, object data,
+        object service, object store, NavexRuntime backend)
     {
         var gates = new Dictionary<string, Delegate>();
         object? Handle(string name, MethodInfo method, object?[] args)
@@ -14,12 +15,13 @@ internal static class IpcChecks
             switch (method.Name)
             {
                 case "get_HasAction": case "get_HasFunction": return gates.ContainsKey(name);
+                case "InvokeFunc": case "InvokeAction": return gates[name].DynamicInvoke(args);
                 case "RegisterFunc": case "RegisterAction": gates.Add(name, (Delegate)args[0]!); break;
                 case "UnregisterFunc": case "UnregisterAction": gates.Remove(name); break;
             }
             return null;
         }
-        var pi = Proxy.Make<IDalamudPluginInterface>((m,a) =>
+        object? InterfaceCall(MethodInfo m, object?[] a)
         {
             if (m.Name == "get_ConfigDirectory") return new DirectoryInfo(AppContext.BaseDirectory);
             if (m.Name is not ("GetIpcSubscriber" or "GetIpcProvider")) return null;
@@ -27,7 +29,8 @@ internal static class IpcChecks
             var gate = DispatchProxy.Create(m.ReturnType,typeof(Proxy));
             ((Proxy)gate).Handler = (method,args) => Handle(name,method,args);
             return gate;
-        });
+        }
+        var pi = Proxy.Make<IDalamudPluginInterface>(InterfaceCall);
         var framework = Proxy.Make<IFramework>((m,_) => m.Name == "get_IsInFrameworkUpdateThread" ? true : null);
         var commands = Proxy.Make<ICommandManager>((_,_) => true);
         Plugin Load() => new(pi, framework, null!, null!, commands);
@@ -69,6 +72,36 @@ internal static class IpcChecks
             Expects<Func<Vector3, bool, bool>>("SimpleMove.PathfindAndMoveTo");
             Expects<Func<bool>>("SimpleMove.PathfindInProgress");
             check(!(bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()!, "not ready without Navex");
+            check((float)gates["vnavmesh.Nav.BuildProgress"].DynamicInvoke()! == 0, "unbound progress");
+
+            // Run Navex's actual IPC registrations in its own load context, with no live game calls.
+            var navPi = DispatchProxy.Create(dalamud.Require("Dalamud.Plugin.IDalamudPluginInterface"),typeof(Proxy));
+            ((Proxy)navPi).Handler = InterfaceCall;
+            var loader = Activator.CreateInstance(nav.Require("Navex.Runtime.NavDataLoader"),
+                null,null,null,data,null,null,service,null,null,null,null);
+            var ipcType = nav.Require("Navex.Integration.PluginIPC");
+            var ipc = Activator.CreateInstance(ipcType,navPi,data,loader,service,store,null);
+            ipcType.Method("Start").Invoke(ipc,null);
+            void Input<T>(string suffix) => check(gates["Navex." + suffix] is T, "Navex." + suffix);
+            foreach (var name in new[]{"Nav.IsReady","Nav.IsGroundReady","Nav.IsFlightSupported","Nav.Reload","Nav.Rebuild"})
+                Input<Func<bool>>(name);
+            Input<Func<float>>("Nav.GroundProgress");
+            Input<Func<float>>("Nav.FlightProgress");
+            Input<Func<Vector3,Vector3,Vector3?>>("Query.Flight.NearestPoint");
+            Input<Func<Vector3,int,float,ulong>>("Move.To");
+            Input<Func<ulong,bool>>("Move.Execute");
+            Input<Action>("Move.Stop");
+            var target = Proxy.Make<IExposedPlugin>((m,_) => m.Name == "get_IsLoaded" ? true : null);
+            ReflectionAccess.FindField(plugin,"target").SetValue(plugin,target);
+            ReflectionAccess.FindField(plugin,"runtime").SetValue(plugin,backend);
+            ReflectionAccess.FindField(plugin,"session").SetValue(plugin,new NavigationSession(backend,_ => {}));
+            check((bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()! &&
+                (float)gates["vnavmesh.Nav.BuildProgress"].DynamicInvoke()! == -1, "Navex ready reaches Questionable as 100%");
+            var point = new Vector3(4,4,4);
+            check(gates["vnavmesh.Query.Voxel.NearestPoint"].DynamicInvoke(point,2f,2f) is Vector3,
+                "legacy voxel query calls real Navex flight query");
+            ipcType.Method("Stop").Invoke(ipc,null);
+            check(!(bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()!, "unloaded Navex stops reporting ready");
         }
         check(gates.Count == 0, "IPC disposal");
         Action existing = () => {};

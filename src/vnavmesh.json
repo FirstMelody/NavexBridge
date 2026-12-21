@@ -7,7 +7,7 @@
   "Tags": ["NavexBridge", "Navex", "vnavmesh"],
   "Punchline": "NavexBridge · 为 Navex 提供 vnavmesh 兼容接口",
   "Description": "NavexBridge 通过 Navex 提供 vnavmesh IPC。请先卸载原版 vnavmesh，再安装此兼容桥。输入 /navexbridge 查看状态。",
-  "AssemblyVersion": "0.2.6.0",
+  "AssemblyVersion": "0.2.7.0",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "CanUnloadAsync": false
