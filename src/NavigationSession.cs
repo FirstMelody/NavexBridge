@@ -3,18 +3,24 @@ using System.Numerics;
 namespace NavexBridge;
 
 // All mutations happen on the framework thread. The worker only produces immutable route snapshots.
-internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
+internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, Func<long>? clock = null)
 {
     private sealed record Pending(Vector3 From, bool Fly, CancellationTokenSource Cancel,
         Task<Route> Worker, TaskCompletionSource<List<Vector3>> Completion);
     private sealed record Candidate(Vector3 From, bool Fly, Route Route, long Created);
-    private sealed record SimplePlan(bool Fly, CancellationTokenSource Cancel, Task<Route> Worker);
+    private sealed record SimplePlan(Vector3 Target, bool Fly, float Range, int Attempt,
+        CancellationTokenSource Cancel, Task<Route> Worker);
+    private sealed record GroundRetry(Vector3 Target, int Attempt, long Due);
+    private const int MaxGroundRetries = 3;
 
     private sealed record Queued(Vector3 From, Vector3 To, bool Fly, CancellationToken Token, float Range,
         AvoidZone? Avoid, TaskCompletionSource<List<Vector3>> Completion);
     private readonly Queue<Queued> queue = [];
     private Pending? pending;
-    private SimplePlan? landingPlan;
+    private SimplePlan? simplePlan;
+    private GroundRetry? retry;
+    private long Now => clock?.Invoke() ?? Environment.TickCount64;
+    public string? SimpleFailure { get; private set; }
     private bool movementAllowed = true;
     private readonly List<Candidate> cache = [];
     private long epoch = nav.Epoch();
@@ -23,8 +29,12 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     private float tolerance = 0.25f;
 
     public bool Running => nav.Running(active);
-    public bool SimplePending => landingPlan != null || (simple && nav.Owns(active) && !nav.Running(active));
+    // Navex can finish a segment before our framework tick. Do not expose an idle
+    // frame between that segment and the next query for the original destination.
+    public bool SimplePending => simplePlan != null || (retry != null && !Running) ||
+        (simple && nav.Owns(active) && !Running);
     public List<Vector3> Remaining => nav.Remaining(active);
+    public int RemainingCount => nav.RemainingCount(active);
     public int PendingCount => queue.Count + (pending == null ? 0 : 1) + (SimplePending ? 1 : 0);
     public int QueuedCount => queue.Count;
     public bool MovementAllowed
@@ -40,7 +50,13 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     public float Tolerance
     {
         get => tolerance;
-        set => tolerance = float.IsFinite(value) && value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+        set
+        {
+            if (!float.IsFinite(value) || value < 0) throw new ArgumentOutOfRangeException(nameof(value));
+            if (value == tolerance) return;
+            tolerance = value;
+            nav.UpdateTolerance(active, tolerance);
+        }
     }
 
     private static bool Finite(Vector3 p) => float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
@@ -80,7 +96,9 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     public void Tick()
     {
         CheckScene();
-        if (landingPlan is { } plan) UpdateLandingPlan(plan);
+        if (nav.Owns(active)) movementAllowed = nav.MovementAllowed;
+        if (retry is { } next) UpdateRetry(next);
+        if (simplePlan is { } plan) UpdateSimplePlan(plan);
         cache.RemoveAll(c => Environment.TickCount64 - c.Created > 30000);
         if (pending is { Worker.IsCompleted: true } request)
         {
@@ -116,6 +134,9 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
         if (points.Count == 0) { Stop(); return; }
         if (points.Any(p => !Finite(p)))
             throw new ArgumentException("Non-finite waypoint");
+        CancelSimplePlan();
+        if (nav.OccupiedByOther(active))
+            throw new InvalidOperationException("Another Navex plan is active");
 
         var start = nav.Position;
         // Questionable offsets flight starts vertically and normally removes the start from the list.
@@ -126,7 +147,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
         foreach (var c in matches) cache.Remove(c);
         var id = nav.Execute(original, points, fly, tolerance, epoch);
         if (id == 0) throw new InvalidOperationException("Navex rejected the movement plan");
-        CancelLandingPlan();
+        SimpleFailure = null;
         active = id;
         if (!movementAllowed) nav.MovementAllowed = false;
         simple = false;
@@ -136,19 +157,33 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     public bool Simple(Vector3 to, bool fly, float range, Func<Vector3, int, float, ulong> move)
     {
         CheckScene();
-        if (SimplePending || !Finite(to) || !float.IsFinite(range) || range < 0) return false;
-        // Move.To applies a nonzero default tolerance and cannot prepend Land
-        // to a walking plan. Use the same exact paths as Path.MoveTo for transitions.
-        if (nav.NeedsExplicitPlan(to, fly, range))
+        if (!Finite(to) || !float.IsFinite(range) || range < 0) return false;
+        if (nav.OccupiedByOther(active)) return false;
+        if (!fly && nav.Diving) return false;
+        if (SimplePending)
         {
-            if (nav.CurrentId != 0 && !nav.Owns(active)) return false;
+            // Keep the original busy contract for concurrent queries. A new goal
+            // may replace recovery work; repeated polls must not reset its budget.
+            var recovering = retry?.Target ?? (simplePlan is { Attempt: > 0 } p ? p.Target : null);
+            if (recovering == null || (recovering == to && !fly && range == 0)) return false;
+            CancelSimplePlan();
+        }
+        SimpleFailure = null;
+        // Move.To discards partial ground corridors. Match Nav.Pathfind's exact
+        // ground requests, while preserving strict positive-radius semantics.
+        if ((!fly && range == 0) || nav.NeedsExplicitPlan(to, fly, range))
+        {
             Stop();
-            var cancel = new CancellationTokenSource();
-            landingPlan = new(fly, cancel, nav.Plan(nav.Position, to, fly, range, cancel.Token));
+            StartSimplePlan(to, fly, range, 0);
             return true;
         }
-        var id = move(to, nav.Mode(to, fly), range);
-        if (id == 0) return false;
+        var id = move(to, nav.Mode(to, fly), range > 0 ? range : tolerance);
+        if (id == 0)
+        {
+            SimpleFailure = $"Navex rejected movement to {to}";
+            return false;
+        }
+        retry = null;
         active = id;
         if (!movementAllowed) nav.MovementAllowed = false;
         simple = true;
@@ -157,32 +192,89 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
 
     public void Stop()
     {
-        CancelLandingPlan();
+        CancelSimplePlan();
         nav.Stop(active);
         active = 0;
         simple = false;
         // A completed query may still be about to execute (Stop -> MoveTo).
     }
 
-    private void UpdateLandingPlan(SimplePlan plan)
+    private void StartSimplePlan(Vector3 target, bool fly, float range, int attempt)
     {
-        if (nav.CurrentId != 0) { CancelLandingPlan(); return; }
-        if (!plan.Worker.IsCompleted) return;
-        landingPlan = null;
-        plan.Cancel.Dispose();
-        if (plan.Worker.IsFaulted) trace(plan.Worker.Exception!.GetBaseException().Message);
-        if (!plan.Worker.IsCompletedSuccessfully) return;
-        var route = plan.Worker.Result;
-        if (route.Diagnostic != null) trace(route.Diagnostic);
-        if (route.Ends.Length == 0) return;
-        active = nav.Execute(route, [.. route.Ends], plan.Fly, tolerance, epoch);
-        if (active != 0 && !movementAllowed) nav.MovementAllowed = false;
+        var cancel = new CancellationTokenSource();
+        simplePlan = new(target, fly, range, attempt, cancel, nav.Plan(nav.Position, target, fly, range, cancel.Token));
     }
 
-    private void CancelLandingPlan()
+    private void UpdateRetry(GroundRetry next)
     {
-        if (landingPlan is not { } plan) return;
-        landingPlan = null;
+        if (nav.Owns(active)) return;
+        // A stop, user input or takeover must never restart movement.
+        var previous = active;
+        active = 0;
+        if (nav.OccupiedByOther(0) || nav.Diving)
+        {
+            retry = null;
+            return;
+        }
+        var state = previous != 0 ? nav.PlanState(previous) : null;
+        if (previous != 0 && state != "Arrived")
+        {
+            retry = null;
+            if (state is "StuckAborted" or "PlanFailed")
+                SimpleFailure = $"{state} while approaching {next.Target}";
+            return;
+        }
+        if (Now < next.Due) return;
+        retry = null;
+        if (Vector3.Distance(nav.Position, next.Target) <= tolerance) return;
+        if (next.Attempt > MaxGroundRetries)
+        {
+            SimpleFailure = $"Ground destination unreachable: from={nav.Position}, target={next.Target}";
+            trace(SimpleFailure);
+            return;
+        }
+        StartSimplePlan(next.Target, false, 0, next.Attempt);
+    }
+
+    private void UpdateSimplePlan(SimplePlan plan)
+    {
+        if (nav.OccupiedByOther(0) || (!plan.Fly && nav.Diving)) { CancelSimplePlan(); return; }
+        if (!plan.Worker.IsCompleted) return;
+        simplePlan = null;
+        plan.Cancel.Dispose();
+        if (plan.Worker.IsCanceled) return;
+        if (plan.Worker.IsFaulted)
+        {
+            SimpleFailure = plan.Worker.Exception!.GetBaseException().Message;
+            trace(SimpleFailure);
+            return;
+        }
+        var route = plan.Worker.Result;
+        if (route.Diagnostic != null) trace(route.Diagnostic);
+        // A partial segment inside the current follow tolerance cannot advance
+        // the character. Treat it as blocked rather than repeatedly starting it.
+        if (route.Ends.Length > 0 && (!route.IsPartial ||
+            (Vector3.Distance(nav.Position, route.Ends[^1]) > tolerance &&
+             Vector3.DistanceSquared(route.Ends[^1], plan.Target) < Vector3.DistanceSquared(nav.Position, plan.Target))))
+            active = nav.Execute(route, [.. route.Ends], plan.Fly, tolerance, epoch);
+        if (active != 0 && !movementAllowed) nav.MovementAllowed = false;
+        if (active != 0 && !route.IsPartial) return;
+        if (!plan.Fly && plan.Range == 0)
+        {
+            // Retry from the live position, never append a straight line across a gap.
+            // Back off on empty results so a polling caller cannot spin every frame.
+            var due = active == 0 && plan.Attempt < MaxGroundRetries ? Now + (500L << plan.Attempt) : 0;
+            retry = new(plan.Target, plan.Attempt + 1, due);
+        }
+        else if (active == 0)
+            SimpleFailure = $"No executable route to {plan.Target}";
+    }
+
+    private void CancelSimplePlan()
+    {
+        retry = null;
+        if (simplePlan is not { } plan) return;
+        simplePlan = null;
         CancelWorker(plan.Worker, plan.Cancel);
     }
 
@@ -197,6 +289,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
     public void CancelAll()
     {
         if (SimplePending) Stop();
+        retry = null;
         CancelQueries();
     }
 
@@ -214,7 +307,8 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace)
 
     public void Reset(bool stop)
     {
-        CancelLandingPlan();
+        CancelSimplePlan();
+        SimpleFailure = null;
         CancelQueries();
         if (stop) Stop();
         active = 0;

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>vnavmesh</AssemblyName>
     <RootNamespace>NavexBridge</RootNamespace>
-    <Version>0.2.7.0</Version>
+    <Version>0.2.8.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <GenerateDependencyFile>false</GenerateDependencyFile>
   </PropertyGroup>

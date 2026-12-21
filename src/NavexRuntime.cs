@@ -19,13 +19,18 @@ internal sealed class NavexRuntime
     private readonly PathCodec paths;
     private readonly Func<ulong, bool> execute;
     private readonly Func<ulong> currentId;
+    private readonly Func<ulong, string?> planState;
     private readonly Action stop;
     private readonly Func<bool> running;
     private readonly Func<List<Vector3>> remaining;
+    private readonly Func<object?> activePath;
+    private readonly Func<int> activeIndex;
+    private object? ownedPath;
+    private bool nativePath;
     public Func<long> Epoch { get; }
     public Func<bool> IsCurrent { get; private init; } = () => true;
 
-    public NavexControls Controls { get; private init; } = null!;
+    public NavexControls Controls { get; init; } = null!;
     private readonly Func<bool> allowed;
     private readonly Action<bool> setAllowed;
     public bool MovementAllowed { get => allowed(); set => setAllowed(value); }
@@ -72,11 +77,16 @@ internal sealed class NavexRuntime
         diving = State("IsDiving");
         flying = State("IsFlying");
         currentId = executor.Getter<ulong>("CurrentPlanID");
+        var info = store.GetType().Method("GetInfo", typeof(ulong));
+        var state = info.ReturnType.Property("State");
+        planState = id => state.GetValue(info.Invoke(store, [id]))?.ToString();
         running = executor.Getter<bool>("IsRunning");
         allowed = executor.Getter<bool>("MovementAllowed");
         setAllowed = executor.GetType().Property("MovementAllowed").SetMethod!.CreateDelegate<Action<bool>>(executor);
         planner = new(service, control, resolve);
         remaining = executor.Getter<List<Vector3>>("Waypoints");
+        activePath = executor.GetType().Method("GetActivePath").CreateDelegate<Func<object?>>(executor);
+        activeIndex = executor.GetType().Method("GetActiveStepIndex").CreateDelegate<Func<int>>(executor);
         underwater = service.GetType().Method("IsUnderWater", typeof(Vector3)).CreateDelegate<Func<Vector3, bool>>(service);
         onGround = service.GetType().Method("IsPointOnGroundMesh", typeof(Vector3), typeof(float))
             .CreateDelegate<Func<Vector3, float, bool>>(service);
@@ -119,6 +129,14 @@ internal sealed class NavexRuntime
     public int Mode(Vector3 to, bool fly) =>
         Convert.ToInt32(!fly ? groundMode : diving() || underwater(to) ? hybridMode : flightMode);
     public ulong CurrentId => currentId();
+    // Navex.ExecutePath can be running without a plan-store ID.
+    public bool OccupiedByOther(ulong id)
+    {
+        var current = currentId();
+        return current == 0 ? running() : current != id;
+    }
+    public string? PlanState(ulong id) => planState(id);
+    public bool Diving => diving();
 
     private Vector3? LandingBelow(Vector3 start)
     {
@@ -157,21 +175,30 @@ internal sealed class NavexRuntime
         var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, budget.Token,
             nearPlayer ? inDive : null, nearPlayer ? inFlight : null)).ConfigureAwait(false);
         if (zone.Clear(from, direct.Ends, fly)) return direct;
-        // Hybrid planning uses live game state. Only retry pure mesh / volume searches off-thread.
-        if (!Equals(mode, hybridMode))
+        // Retry only pure mesh / volume searches off-thread. A landing can keep
+        // its native final descent when the collision is on the airborne leg.
+        Route? descent = null;
+        if (Equals(mode, hybridMode))
         {
-            foreach (var via in zone.Detours(from, to, fly))
-            {
-                if (!zone.Clear(from, [via, to], fly)) continue;
-                budget.Token.ThrowIfCancellationRequested();
-                if (epoch != Epoch()) throw new OperationCanceledException();
-                var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, budget.Token)).ConfigureAwait(false);
-                if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
-                if (epoch != Epoch()) throw new OperationCanceledException();
-                var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, budget.Token)).ConfigureAwait(false);
-                if (second.Ends.Length != 0 && zone.Clear(first.Ends[^1], second.Ends, fly))
-                    return paths.Join(first, second, to, fly, range);
-            }
+            if (!land || !nearPlayer || !inFlight) return new(direct.Path, []);
+            descent = paths.LandingTail(direct);
+            if (descent == null || !zone.Clear(direct.Ends[^2], descent.Ends, true)) return new(direct.Path, []);
+            mode = flightMode;
+            to = direct.Ends[^2];
+        }
+        foreach (var via in zone.Detours(from, to, fly))
+        {
+            if (!zone.Clear(from, [via, to], fly)) continue;
+            budget.Token.ThrowIfCancellationRequested();
+            if (epoch != Epoch()) throw new OperationCanceledException();
+            var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, budget.Token)).ConfigureAwait(false);
+            if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
+            if (epoch != Epoch()) throw new OperationCanceledException();
+            var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, budget.Token)).ConfigureAwait(false);
+            if (second.Ends.Length == 0 || !zone.Clear(first.Ends[^1], second.Ends, fly)) continue;
+            if (descent != null && second.Ends[^1] != to) continue;
+            var joined = paths.Join(first, second, to, fly, range);
+            return descent == null ? joined : paths.Join(joined, descent, descent.Ends[^1], true, 0);
         }
         return new(direct.Path, []);
     }
@@ -200,7 +227,7 @@ internal sealed class NavexRuntime
                 .ConfigureAwait(false);
             CheckScene();
             if (retry.Ends.Length == 0 || !Closer(retry.Ends[^1])) return partial;
-            return retry with { Diagnostic = $"Ground Partial, requested={to}, original={last}, " +
+            return retry with { IsPartial = true, Diagnostic = $"Ground Partial, requested={to}, original={last}, " +
                 $"replanned to reachable endpoint={retry.Ends[^1]}, steps={retry.Ends.Length}" };
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !token.IsCancellationRequested && epoch == Epoch())
@@ -229,7 +256,26 @@ internal sealed class NavexRuntime
             if (LandingBelow(start) is not { } touchdown) return 0;
             path = paths.PrependLanding(path, start, touchdown);
         }
-        return paths.Execute(path, points[^1], epoch, execute);
+        var id = paths.Execute(path, points[^1], epoch, execute);
+        if (id != 0)
+        {
+            ownedPath = path;
+            nativePath = original != null;
+        }
+        return id;
+    }
+
+    public void UpdateTolerance(ulong id, float tolerance)
+    {
+        if (Running(id) && ownedPath != null && ReferenceEquals(activePath(), ownedPath))
+            paths.SetTolerance(ownedPath, tolerance, nativePath);
+    }
+
+    public int RemainingCount(ulong id)
+    {
+        if (!Running(id)) return 0;
+        var count = activePath() is { } path ? paths.Count(path) : -1;
+        return count < 0 ? remaining().Count : Math.Max(0, count - activeIndex());
     }
 
     public bool Owns(ulong id) => id != 0 && currentId() == id;

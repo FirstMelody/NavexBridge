@@ -46,6 +46,8 @@ Check(nav.Require("Navex.Game.GameWorldState").Property("ReferencePosition").Pro
 var marker = nav.Require("Navex.Game.GameWorldState").GetMethod("TryGetFlagMarker")!.GetParameters()[0];
 Check(marker.IsOut && marker.ParameterType.GetElementType()!.Property("Position").PropertyType == typeof(Vector2),
     "world flag position");
+Check(marker.ParameterType.GetElementType()!.Property("TerritoryID").PropertyType ==
+    nav.Require("Navex.Game.GameWorldState").Property("CurrentTerritoryID").PropertyType, "flag and territory IDs agree");
 var configType = nav.Require("Navex.Hosting.PluginConfigStore");
 foreach (var property in new[]{"AutoLoadNavmesh","EnableDTR"})
     Check(configType.Property("Current").PropertyType.Property(property) is { CanRead: true, CanWrite: true } p &&
@@ -86,10 +88,13 @@ Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real Dot
 var data = New(Runtime("NavDataStore"));
 var terrain = New(core.Require("Navex.Core.Data.GroundNavData"),null,mesh,0,0,null);
 var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
-// One open flight region. Straight flight and hybrid approach paths need no graph search.
+// An open flight region with a real graph for avoidance queries.
 var volume = New(core.Require("Navex.Core.Data.Flight.FlightVolume"),Vector3.Zero,1f,1f,
     1,1,1,new int[1],Array.Empty<int>(),Array.Empty<ulong>());
-var airspace = New(core.Require("Navex.Core.Data.FlightNavData"),null,volume,null);
+var buildGraph = core.Require("Navex.Core.Build.Flight.FlightGraphBuilder").GetMethod("Build")!;
+var graph = buildGraph.Invoke(null,buildGraph.GetParameters().Length == 3
+    ? [volume,null,CancellationToken.None] : [volume,null,CancellationToken.None,1,null]);
+var airspace = New(core.Require("Navex.Core.Data.FlightNavData"),null,volume,graph);
 var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,airspace,links);
 data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
 using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
@@ -111,6 +116,7 @@ bool Begin(ulong id)
     if (!(bool)store.GetType().GetMethod("TryBeginExecution")!.Invoke(store,a)!) return false;
     exec.CurrentPlanID = id;
     exec.Path = a[1];
+    exec.StepIndex = 0;
     exec.IsRunning = true;
     exec.Waypoints = [.. new PathCodec(store).Export(exec.Path!)];
     return true;
@@ -122,17 +128,21 @@ void Stop()
 }
 object? Resolve(Type type) => new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType);
 var control = new GameControl(exec);
-var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop,Resolve);
+var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop,Resolve)
+{
+    Controls = new(new ConfigStore(), new MainWindow(), new FlagWorld())
+};
 Check(backend.Mode(end,false) == 1 && backend.Mode(end,true) == 2, "Move.To ground and flight modes");
 using (context.EnterContextualReflection())
-    IpcChecks.Run(Check,nav,dalamud,data,service,store,backend);
+    IpcChecks.Run(Check,nav,dalamud,data,service,store,backend,exec);
 Check(backend.Floor(new(5,5.9f,5),true,0.2f)?.Y == 1, "floor below, ignoring closer overhead surface");
 Check(backend.Floor(new(5,6,5),true,0.2f)?.Y == 6, "exact floor");
 Check(backend.Floor(new(5,1024,5),true,0.2f)?.Y == 11, "highest floor");
 Check(backend.Floor(new(5,1024,5),false,0.2f)?.Y == 6, "unreachable filtered");
 Check(backend.Floor(new(5,0,5),true,0.2f) == null && backend.Floor(new(100,10,5),true,0.2f) == null, "no floor");
 var log = new List<string>();
-var session = new NavigationSession(backend,log.Add);
+long now = 0;
+var session = new NavigationSession(backend,log.Add,() => now);
 List<Vector3> Finish(Task<List<Vector3>> task)
 {
     if (!SpinWait.SpinUntil(() => { session.Tick(); return task.IsCompleted; },5000)) throw new TimeoutException();
@@ -218,6 +228,9 @@ object FirstStep() => ActiveSteps()[0];
 string[] Actions() => ActiveSteps().Select(s => s.GetType().Property("Action").GetValue(s)!.ToString()!).ToArray();
 object Prop(string name) => FirstStep().GetType().Property(name).GetValue(FirstStep())!;
 Check((float)Prop("Tolerance") == 0.4f && Prop("Action").ToString() == "Walk", "external tolerance");
+session.Tolerance = 2f;
+Check((float)Prop("Tolerance") == 2f, "live tolerance change for AutoDuty final waypoint");
+session.Tolerance = 0.4f;
 session.Move([end],true);
 Check(Actions().SequenceEqual(["Fly","Land"]), "direct flight to ground includes landing");
 exec.IsDiving = true;
@@ -245,10 +258,10 @@ using (context.EnterContextualReflection())
     var executorType = Runtime("NavigationMoveExecutor");
     var gameControl = unified ? New(controlType,condition) : null;
     var executor = New(executorType,null,data,service,store,null,gameControl,null,condition,null);
+    var real = new NavexRuntime(data,service,store,executor,player,gameControl ?? control,Begin,Stop,Resolve);
+    Check(real.CurrentId == 0 && real.MovementAllowed, "bind actual executor including path and index getters");
     if (unified)
     {
-        var real = new NavexRuntime(data,service,store,executor,player,gameControl!,Begin,Stop,Resolve);
-        Check(real.CurrentId == 0 && real.MovementAllowed, "bind real executor and GameControlService");
         ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "Diving";
         Check(real.Mode(end,true) == 0, "diving state from real GameControlService");
         ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "InFlight";
@@ -261,6 +274,14 @@ using (context.EnterContextualReflection())
         "Navex keeps descending while airborne inside the normal arrival tolerance");
 }
 var hover = end + Vector3.UnitY * 2.6f;
+var blockedApproach = new AvoidZone(Vector3.Lerp(airborne,arriving[^2],0.5f),1.5f);
+var diverted = Finish(session.Plan(airborne,end,true,default,0,blockedApproach));
+Check(diverted.Count >= 4 && diverted[^1] == end && blockedApproach.Clear(airborne,[..diverted],true),
+    "detour around blocked flight approach");
+session.Move([..diverted.Skip(1)],true);
+Check(Actions()[^1] == "Land" && log.Last().Contains("native"),"detour preserves native final descent");
+Check(Finish(session.Plan(airborne,end,true,default,0,new AvoidZone(end,1))).Count == 0,
+    "reject a blocked landing instead of routing through it");
 if (unified)
 {
     var remote = Finish(session.Plan(new Vector3(18,12,8),end,true,default,0,new AvoidZone(new(50,50,50),1)));
@@ -322,7 +343,8 @@ if (unified)
 {
     Check(session.Simple(end,true,3,UnexpectedMove), "1.0 simple flight with radius uses the flight planner");
     FinishSimple();
-    Check(session.Running && Actions().SequenceEqual(["Fly"]), "1.0 simple flight with radius skips landing");
+    Check(session.Running && Actions().SequenceEqual(["Fly"]) && (float)Prop("Tolerance") == 3f,
+        "1.0 simple flight with radius skips landing and preserves final radius");
 }
 session.Simple(end,true,0,UnexpectedMove);
 session.CancelAll();
@@ -344,11 +366,19 @@ Check(Actions().SequenceEqual(["Walk"]), "no landing after touchdown");
 exec.CurrentPlanID = 9999;
 session.Stop();
 Check(exec.CurrentPlanID == 9999 && !session.Running,"do not stop another plugin's plan");
+try { session.Move([end],false); throw new Exception("foreign movement replaced"); }
+catch (InvalidOperationException) { Check(exec.CurrentPlanID == 9999,"MoveTo cannot replace another plugin's plan"); }
+Check(!session.Simple(end,false,0,UnexpectedMove) && !session.Simple(end,false,1,UnexpectedMove) &&
+      !session.Simple(hover,true,0,UnexpectedMove), "SimpleMove cannot replace another plugin's plan");
+exec.CurrentPlanID = 0;
+Check(exec.IsRunning && !session.Simple(end,false,0,UnexpectedMove),"protect unnumbered Navex.ExecutePath movement");
+Stop();
 Check(session.Plan(start,end,false,cts.Token).IsCanceled, "pre-cancel");
 Check(session.Simple(end,false,1,(v,m,r) => { exec.IsRunning = false; return exec.CurrentPlanID = 123; }) &&
       session.SimplePending && !session.Simple(end,false,0,(_,_,_)=>999), "reject concurrent SimpleMove while planning");
 exec.IsRunning = true;
 Check(session.Running && !session.SimplePending,"SimpleMove execution");
+session.Stop();
 var bad = Finish(session.Plan(start,new(1000,1000,1000),false,default));
 Check(bad.Count == 0,"failed plans do not export a fake start");
 Check(backend.Nearest(new(5,10.9f,5), 1, 8, true)?.Y == 11, "nearest ground point");
@@ -415,12 +445,117 @@ Check(Finish(session.Plan(start,npc,false,default,0,new AvoidZone(npc,0))).Seque
     "zero-radius avoidance preserves ordinary ground planning");
 Check(Finish(session.Plan(start,npc,false,default,0,new AvoidZone(new(100,0,100),1))).Count == 0,
     "avoidance does not reuse an unconstrained partial");
+// Simulate AutoDuty's actual advance predicate and the framework order where
+// Navex completes a plan before the bridge gets its next Update.
+bool Advance() => !session.SimplePending && session.RemainingCount == 0;
+void Complete(string state)
+{
+    var finish = store.GetType().GetMethod("CompleteExecution")!;
+    finish.Invoke(store,[exec.CurrentPlanID,Enum.Parse(finish.GetParameters()[1].ParameterType,state)]);
+    Stop();
+}
+void PartialMove()
+{
+    player.ReferencePosition = start;
+    Check(session.Simple(npc,false,0,UnexpectedMove) && !Advance(), "AutoDuty waits during ground planning");
+    FinishSimple();
+    Check(!Advance() && session.Running && session.Remaining.SequenceEqual(closer.Skip(1)),
+        "SimpleMove executes refined native ground corridor, never the unreachable gap");
+}
+PartialMove();
+player.ReferencePosition = new Vector3(13,1,4);
+Complete("Arrived");
+FinishSimple();
+Check(session.Running && session.Remaining[^1] == npc, "retry from new position reaches original target");
+session.Stop();
+PartialMove();
+session.CancelAll();
+Complete("Arrived");
+session.Tick();
+Check(Advance(), "cancel-all clears continuation while leaving current segment alone");
+PartialMove();
+player.ReferencePosition = closer[^1];
+Complete("Arrived");
+Check(!Advance(), "no false arrival between partial segment and retry");
+session.Tick();
+Check(!Advance(), "incomplete goal remains pending after first retry");
+session.Stop();
+now += 10000;
+session.Tick();
+Check(Advance() && !session.Running, "stop drops pending ground retry");
+PartialMove();
+Complete("UserCanceled");
+session.Tick();
+Check(Advance() && !session.Running, "manual cancellation must not restart a partial");
+PartialMove();
+Complete("StuckAborted");
+session.Tick();
+Check(Advance() && session.SimpleFailure?.Contains("StuckAborted") == true,"report Navex stuck abort");
+PartialMove();
+Complete("Arrived");
+exec.CurrentPlanID = 999;
+session.Tick();
+Check(Advance() && exec.CurrentPlanID == 999, "takeover cancels continuation");
+Stop();
+PartialMove();
+player.ReferencePosition = npc;
+Complete("Arrived");
+session.Tick();
+Check(Advance() && session.SimpleFailure == null, "skip retry when player already reached original goal");
+PartialMove();
+player.ReferencePosition = closer[^1];
+Complete("Arrived");
+Check(SpinWait.SpinUntil(() => { now += 5000; session.Tick(); return Advance() || session.Running; },5000) &&
+      session.SimpleFailure != null && !session.Running, "unreachable goal exhausts bounded retries without phantom movement");
+player.ReferencePosition = start;
+session.Stop();
 data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
+// Replay AutoDuty's repeated boss-target polling against an unreachable target.
+// This fixture has no dungeon geometry, so this tests the failure protocol only.
+var boss = new Vector3(660,-15,-139);
+var messages = log.Count;
+Check(session.Simple(boss,false,0,UnexpectedMove),"begin unavailable boss route");
+void WaitForResult(int expected)
+{
+    Check(SpinWait.SpinUntil(() => { session.Tick(); return log.Count > messages; },5000) &&
+          session.SimplePending && !session.Running, $"pending through empty result {expected}");
+    messages = log.Count;
+}
+WaitForResult(1);
+for (var attempt = 0; attempt < 3; ++attempt)
+{
+    now += (500L << attempt) - 1;
+    for (var frame = 0; frame < 100; frame++)
+    {
+        session.Tick();
+        if (Advance() || session.Simple(boss,false,0,UnexpectedMove))
+            throw new Exception("duplicate poll bypassed recovery");
+    }
+    Check(log.Count == messages,"no resubmission during backoff");
+    now++;
+    WaitForResult(attempt + 2);
+}
+session.Tick();
+Check(Advance() && session.SimpleFailure != null, "finite empty-route recovery reports failure");
+Check(session.Simple(boss,false,0,UnexpectedMove),"allow a fresh request after failure");
+messages = log.Count;
+WaitForResult(1);
+Check(session.Simple(end,false,0,UnexpectedMove), "new target replaces retry");
+FinishSimple();
+Check(session.Running && session.Remaining[^1] == end && session.SimpleFailure == null,
+    "new target wins over stale retry");
+exec.MovementAllowed = false;
+session.Tick();
+session.Stop();
+Check(!session.MovementAllowed, "Navex pause state retained after stop");
+session.MovementAllowed = true;
 var near = Finish(session.Plan(start,end,false,default,10));
 Check(near[^1] == start, "ground planning with range");
 session.Tolerance = 0.35f;
 session.Move([..near.Skip(1)], false);
-Check((float)Prop("Tolerance") == 0.35f && log.Last().Contains("native"), "native path follow tolerance");
+Check((float)Prop("Tolerance") == 10 && log.Last().Contains("native"), "native path preserves requested radius");
+session.Tolerance = 0.5f;
+Check((float)Prop("Tolerance") == 10, "live tolerance does not overwrite requested radius");
 session.Stop();
 var avoided = Finish(session.Plan(start,end,false,default,0,new AvoidZone(new(4,1,4),1)));
 Check(avoided.Count >= 3 && avoided[^1] == end && new AvoidZone(new(4,1,4),1).Clear(start,[..avoided],false),
@@ -441,13 +576,9 @@ session.MovementAllowed = true;
 Check(exec.MovementAllowed,"resume owned move");
 session.Stop();
 session.MovementAllowed = false;
-Check(session.Simple(end, false, 0, (_, _, _) =>
-{
-    exec.IsRunning = false;
-    exec.MovementAllowed = true;
-    return exec.CurrentPlanID = 567;
-}) && session.SimplePending && !exec.MovementAllowed, "SimpleMove respects pause while planning");
-exec.IsRunning = true;
+Check(session.Simple(end,false,0,UnexpectedMove) && session.SimplePending && !session.MovementAllowed,
+    "SimpleMove respects pause while planning");
+FinishSimple();
 Check(session.Running && !session.MovementAllowed, "SimpleMove remains paused on execution");
 session.MovementAllowed = true;
 Check(exec.MovementAllowed, "SimpleMove can resume");
@@ -463,6 +594,8 @@ var config = new ConfigStore();
 var controls = new NavexControls(config,new MainWindow(),new FlagWorld()) { AutoLoad = true, Dtr = true, Window = true };
 Check(controls.AutoLoad && controls.Dtr && controls.Window && config.Saves == 2, "window, DTR and autoload");
 Check(controls.Flag() == new Vector2(5,3), "flag marker binding");
+Check(new NavexControls(config,new MainWindow(),new FlagWorld { CurrentTerritoryID = 2 }).Flag() == null,
+    "cross-territory flag ignored");
 var stale = session.Plan(start,end,false,default);
 session.Simple(end,true,0,UnexpectedMove);
 data.GetType().Method("Clear").Invoke(data,null);
@@ -492,9 +625,10 @@ sealed class ConfigStore
 }
 sealed class Config { public bool AutoLoadNavmesh { get; set; } public bool EnableDTR { get; set; } }
 sealed class MainWindow { public bool IsOpen { get; set; } }
-sealed record FlagMarker(Vector2 Position);
+sealed record FlagMarker(Vector2 Position, uint TerritoryID = 1);
 sealed class FlagWorld
 {
+    public uint CurrentTerritoryID { get; init; } = 1;
     public bool TryGetFlagMarker(out FlagMarker marker) { marker = new(new(5,3)); return true; }
 }
 sealed class Player { public Vector3 ReferencePosition { get; set; } }
@@ -514,5 +648,8 @@ sealed class Executor
     public ulong CurrentPlanID { get; set; }
     public bool IsRunning { get; set; }
     public object? Path { get; set; }
+    public object? GetActivePath() => Path;
+    public int StepIndex { get; set; }
+    public int GetActiveStepIndex() => StepIndex;
     public List<Vector3> Waypoints { get; set; } = [];
 }

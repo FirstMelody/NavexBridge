@@ -27,6 +27,9 @@ internal sealed class NavexControls(object configStore, object window, object wo
     {
         object?[] args = [null];
         if (!(bool)marker.Invoke(world, args)!) return null;
-        return (Vector2)args[0]!.GetType().Property("Position").GetValue(args[0])!;
+        var flag = args[0]!;
+        if (!Equals(flag.GetType().Property("TerritoryID").GetValue(flag),
+            world.GetType().Property("CurrentTerritoryID").GetValue(world))) return null;
+        return (Vector2)flag.GetType().Property("Position").GetValue(flag)!;
     }
 }

@@ -75,6 +75,21 @@ internal sealed class PathCodec
         return new(path, [], $"{detail}, rejected");
     }
 
+    // Detour only an uninterrupted airborne approach. Never drop a takeoff,
+    // dive transition or other action to splice a flight into a hybrid plan.
+    public Route? LandingTail(Route route)
+    {
+        if (route.Ends.Length < 2) return null;
+        var action = stepType.Property("Action");
+        var source = ((IEnumerable)steps.GetValue(route.Path)!).Cast<object>().ToArray();
+        if (!land.Equals(action.GetValue(source[^1])) ||
+            source.SkipLast(1).Any(step => !fly.Equals(action.GetValue(step)))) return null;
+        var tail = Array.CreateInstance(stepType, 1);
+        tail.SetValue(source[^1], 0);
+        var target = route.Ends[^1];
+        return new(pathCtor.Invoke([success, flightMode, target, target, 0f, tail]), [target]);
+    }
+
     public Route Join(Route a, Route b, Vector3 destination, bool flying, float range)
     {
         var array = Array.CreateInstance(stepType, a.Ends.Length + b.Ends.Length);
@@ -91,18 +106,31 @@ internal sealed class PathCodec
         // NavigationStep is a value type. Edit boxed copies so the cached native plan stays untouched.
         var source = ((IEnumerable)steps.GetValue(path)!).Cast<object>().ToArray();
         var adjusted = Array.CreateInstance(stepType, source.Length);
+        for (int i = 0; i < source.Length; i++) adjusted.SetValue(source[i], i);
+        object Read(string key) => path.GetType().Property(key).GetValue(path)!;
+        var copy = pathCtor.Invoke([Read("Status"), Read("RequestedMode"), Read("RequestedDestination"),
+            Read("FinalDestination"), Read("DestinationTolerance"), adjusted]);
+        SetTolerance(copy, tolerance, true);
+        return copy;
+    }
+
+    public int Count(object path) => steps.GetValue(path) is ICollection list ? list.Count : -1;
+
+    // Only called on our private execution copy. The caller's destination radius
+    // belongs to the final step and is independent of the path-following tolerance.
+    public void SetTolerance(object path, float tolerance, bool native)
+    {
+        var adjusted = (Array)steps.GetValue(path)!;
+        var preserveLast = native && (float)path.GetType().Property("DestinationTolerance").GetValue(path)! > 0;
         var action = stepType.Property("Action");
         var radius = stepType.Property("Tolerance");
-        for (int i = 0; i < source.Length; i++)
+        for (int i = 0; i < adjusted.Length - (preserveLast ? 1 : 0); i++)
         {
-            var step = source[i];
+            var step = adjusted.GetValue(i)!;
             if (action.GetValue(step)?.ToString() is "Walk" or "Fly" or "DiveMove")
                 radius.SetValue(step, tolerance);
             adjusted.SetValue(step, i);
         }
-        object Read(string key) => path.GetType().Property(key).GetValue(path)!;
-        return pathCtor.Invoke([Read("Status"), Read("RequestedMode"), Read("RequestedDestination"),
-            Read("FinalDestination"), Read("DestinationTolerance"), adjusted]);
     }
 
     public bool IsGround(object path)

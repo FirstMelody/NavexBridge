@@ -129,7 +129,7 @@ public sealed class Plugin : IDalamudPlugin
         Func3("Query.Voxel.NearestPoint", (Vector3 p, float xz, float y) =>
             Active == null ? null : voxel.InvokeFunc(p, new(xz, y, xz)));
 
-        Func0("Path.NumWaypoints", () => Active?.Remaining.Count ?? 0);
+        Func0("Path.NumWaypoints", () => Active?.RemainingCount ?? 0);
         Func0("Path.GetMovementAllowed", () => Active?.MovementAllowed == true);
         Set<bool>("Path.SetMovementAllowed", v => RequireActive().MovementAllowed = v);
         Func0("Path.GetTolerance", () => Active?.Tolerance ?? 0.25f);
@@ -222,7 +222,8 @@ public sealed class Plugin : IDalamudPlugin
         IsReady() && session!.Simple(p, fly, range, move.InvokeFunc);
 
     private void Report() => chat.Print($"[NavexBridge] {status} | Ready={IsReady()} | " +
-        $"Queries={Active?.PendingCount ?? 0} | SimplePending={Active?.SimplePending == true} | Moving={Active?.Running == true}");
+        $"Queries={Active?.PendingCount ?? 0} | SimplePending={Active?.SimplePending == true} | Moving={Active?.Running == true}" +
+        (Active?.SimpleFailure is { } failure ? $" | SimpleMove failed: {failure}" : ""));
 
     private void Update(IFramework _)
     {
