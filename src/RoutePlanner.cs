@@ -87,6 +87,8 @@ internal sealed class RoutePlanner
         public Task Start(string mode, object?[] args, CancellationToken token)
         {
             var (planner, plan, requestType) = planners[mode];
+            if (mode == "Flight" && requestType.GetConstructors().Any(ctor => ctor.GetParameters().Length == 5))
+                args = [.. args, 0u];
             var request = Activator.CreateInstance(requestType, args);
             return run((data, cancel) =>
             {
@@ -94,6 +96,9 @@ internal sealed class RoutePlanner
                 {
                     "Ground" => [ground.GetValue(data) ?? throw new InvalidOperationException("Ground mesh not ready"),
                         links.GetValue(data), request, cancel],
+                    "Flight" when plan.GetParameters().Length == 4 =>
+                        [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"),
+                            links.GetValue(data), request, cancel],
                     "Flight" => [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"), request, cancel],
                     _ => [data, request, cancel]
                 };
