@@ -67,10 +67,11 @@ internal sealed class RoutePlanner
     private sealed class UnifiedQueries<TData, TPath> : IUnifiedQueries
     {
         private readonly Func<Func<TData, CancellationToken, TPath>, CancellationToken, Task<TPath>> run;
-        private readonly Dictionary<string, (object Planner, MethodInfo Plan, Type Request)> planners = [];
+        private readonly Dictionary<string, (object Planner, MethodInfo Plan, ConstructorInfo Request)> planners = [];
         private readonly PropertyInfo ground = typeof(TData).Property("Ground");
         private readonly PropertyInfo flight = typeof(TData).Property("Flight");
         private readonly PropertyInfo links = typeof(TData).Property("Links");
+        private readonly bool flightUsesLinks;
 
         public UnifiedQueries(object service, MethodInfo scheduler, Func<Type, object?> resolve)
         {
@@ -80,19 +81,30 @@ internal sealed class RoutePlanner
                 var type = typeof(TData).Assembly.Require($"Navex.Core.Query.I{mode}Planner");
                 var planner = resolve(type) ?? throw new InvalidOperationException($"Missing Navex service {type}");
                 var plan = type.GetMethod("Plan") ?? throw new MissingMethodException(type.Name, "Plan");
-                planners[mode] = (planner, plan, plan.GetParameters()[^2].ParameterType);
+                var signature = plan.GetParameters();
+                if (mode == "Flight") flightUsesLinks = signature[1].ParameterType == links.PropertyType;
+                var request = signature[^2].ParameterType.GetConstructors().Single();
+                planners[mode] = (planner, plan, request);
             }
         }
 
         public Task Start(string mode, object?[] args, CancellationToken token)
         {
-            var (planner, plan, requestType) = planners[mode];
-            var request = Activator.CreateInstance(requestType, args);
+            var (planner, plan, constructor) = planners[mode];
+            // Newer Navex adds an optional ActiveConditionMask to FlightQueryRequest.
+            // Let the constructor supply defaults for trailing optional parameters only.
+            var parameters = constructor.GetParameters();
+            if (args.Length < parameters.Length)
+                args = [.. args, .. parameters.Skip(args.Length).Select(p => p.HasDefaultValue
+                    ? p.DefaultValue : throw new MissingMethodException($"Required {mode} parameter {p.Name}"))];
+            var request = constructor.Invoke(args);
             return run((data, cancel) =>
             {
                 object?[] parameters = mode switch
                 {
                     "Ground" => [ground.GetValue(data) ?? throw new InvalidOperationException("Ground mesh not ready"),
+                        links.GetValue(data), request, cancel],
+                    "Flight" when flightUsesLinks => [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"),
                         links.GetValue(data), request, cancel],
                     "Flight" => [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"), request, cancel],
                     _ => [data, request, cancel]

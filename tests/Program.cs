@@ -155,9 +155,19 @@ session.Stop();
 session.Move([..path.Skip(1)],false);
 cts.Cancel();
 session.Tick();
-Check(log.Last().Contains("native") && session.Running && session.Remaining.Count == path.Count-1, "Stop / Move / late cancel keeps native plan");
+Check(log.Last().Contains("native") && session.Running && session.Remaining.SequenceEqual(path.Skip(1).SkipLast(1)),
+    "Stop / Move / late cancel keeps native steps without executing the IPC goal twice");
 session.Stop();
 Check(!session.Running && session.Remaining.Count == 0, "stop and remaining points");
+// The requested point is above the synthetic mesh. Its projection, not the raw request,
+// must survive dropping the IPC goal and be the only final step on a full round trip.
+var projected = Finish(session.Plan(start, end + Vector3.UnitY, false, default));
+Check(projected.Count >= 3 && projected[^2] == end && projected[^1] == end,
+    "ground query retains the resolved endpoint when the request is off the mesh");
+session.Move(projected,false);
+Check(log.Last().Contains("native") && session.Remaining.SequenceEqual([end]),
+    "untrimmed IPC path reuses the native route without a second final step");
+session.Stop();
 // Ul'dah, quest 3223 sequence 1. Replay Navex's actual partial corridor into the real plan store.
 var codec = new PathCodec(store);
 var spawn = new Vector3(-119.127075f,2,-139.29877f);
@@ -433,11 +443,11 @@ var islandGround = New(terrain.GetType(),null,islandMesh,0,0,null);
 data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"island",islandGround,null,links)]);
 var npc = new Vector3(12.25f,1,2.5f);
 var closer = Finish(session.Plan(start,npc,false,default));
-Check(closer.Count >= 2 && closer[0] == start && closer[^1] == new Vector3(10,1,2.5f) &&
+Check(closer.Count >= 3 && closer[0] == start && closer[^2] == closer[^1] && closer[^1] == new Vector3(10,1,2.5f) &&
       Vector3.Distance(closer[^1],npc) < 3 && closer.All(p => p.X <= 10),
     "replanned ground path reaches interaction range without crossing the gap");
 session.Move([..closer.Skip(1)],false);
-Check(log.Last().Contains("native") && session.Remaining.SequenceEqual(closer.Skip(1)),
+Check(log.Last().Contains("native") && session.Remaining.SequenceEqual(closer.Skip(1).SkipLast(1)),
     "replanned route survives Questionable Skip(1) as a native path");
 session.Stop();
 Check(Finish(session.Plan(start,npc,false,default,1)).Count == 0, "explicit tolerance does not accept the partial");
@@ -459,7 +469,7 @@ void PartialMove()
     player.ReferencePosition = start;
     Check(session.Simple(npc,false,0,UnexpectedMove) && !Advance(), "AutoDuty waits during ground planning");
     FinishSimple();
-    Check(!Advance() && session.Running && session.Remaining.SequenceEqual(closer.Skip(1)),
+    Check(!Advance() && session.Running && session.Remaining.SequenceEqual(closer.Skip(1).SkipLast(1)),
         "SimpleMove executes refined native ground corridor, never the unreachable gap");
 }
 PartialMove();
