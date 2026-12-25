@@ -10,9 +10,13 @@ internal static class IpcChecks
         object service, object store, NavexRuntime backend, Executor executor)
     {
         var gates = new Dictionary<string, Delegate>();
+        var frameworkThread = Environment.CurrentManagedThreadId;
+        bool OnFramework() => Environment.CurrentManagedThreadId == frameworkThread;
         var config = Directory.CreateTempSubdirectory("NavexBridge-IPC-");
         object? Handle(string name, MethodInfo method, object?[] args)
         {
+            if (!OnFramework() && name.StartsWith("Navex."))
+                throw new InvalidOperationException("Worker touched the Navex backend: " + name);
             switch (method.Name)
             {
                 case "get_HasAction": case "get_HasFunction": return gates.ContainsKey(name);
@@ -32,8 +36,22 @@ internal static class IpcChecks
             return gate;
         }
         var pi = Proxy.Make<IDalamudPluginInterface>(InterfaceCall);
-        bool onFramework = true;
-        var framework = Proxy.Make<IFramework>((m,_) => m.Name == "get_IsInFrameworkUpdateThread" ? onFramework : null);
+        IFramework.OnUpdateDelegate? update = null;
+        var ticks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        var framework = Proxy.Make<IFramework>((m,args) =>
+        {
+            switch (m.Name)
+            {
+                case "get_IsInFrameworkUpdateThread": return OnFramework();
+                case "add_Update": update += (IFramework.OnUpdateDelegate)args[0]!; break;
+                case "remove_Update": update -= (IFramework.OnUpdateDelegate)args[0]!; break;
+                case "RunOnTick" when args[0] is Func<Task<List<Vector3>>> plan:
+                    var result = new TaskCompletionSource<Task<List<Vector3>>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    ticks.Enqueue(() => result.SetResult(plan()));
+                    return result.Task.Unwrap();
+            }
+            return null;
+        });
         var commands = Proxy.Make<ICommandManager>((_,_) => true);
         Plugin Load() => new(pi, framework, null!, null!, commands);
         using (var plugin = Load())
@@ -73,7 +91,9 @@ internal static class IpcChecks
             Expects<Func<Vector3, bool, float, bool>>("SimpleMove.PathfindAndMoveCloseTo");
             Expects<Func<Vector3, bool, bool>>("SimpleMove.PathfindAndMoveTo");
             Expects<Func<bool>>("SimpleMove.PathfindInProgress");
-            check(!(bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()!, "not ready without Navex");
+            var isReady = (Func<bool>)gates["vnavmesh.Nav.IsReady"];
+            bool WorkerReady() => Task.Run(isReady).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            check(!isReady() && !WorkerReady(), "not ready without Navex");
             check((float)gates["vnavmesh.Nav.BuildProgress"].DynamicInvoke()! == 0, "unbound progress");
 
             // Run Navex's actual IPC registrations in its own load context, with no live game calls.
@@ -103,14 +123,43 @@ internal static class IpcChecks
             var point = new Vector3(4,4,4);
             check(gates["vnavmesh.Query.Voxel.NearestPoint"].DynamicInvoke(point,2f,2f) is Vector3,
                 "legacy voxel query calls real Navex flight query");
+            void Tick()
+            {
+                while (ticks.TryDequeue(out var start)) start();
+                update!(framework);
+            }
+            Tick();
+            check(WorkerReady(), "worker sees ready without calling Navex off-thread");
+            check(!Task.Run(() => (bool)gates["vnavmesh.SimpleMove.PathfindAndMoveTo"].DynamicInvoke(point,false)!).GetAwaiter().GetResult(),
+                "off-thread synchronous moves remain forbidden even when ready");
+            var navReady = gates["Navex.Nav.IsReady"];
+            gates["Navex.Nav.IsReady"] = (Func<bool>)(() => false);
+            Tick();
+            check(!WorkerReady(), "worker sees navigation data invalidated");
+            gates["Navex.Nav.IsReady"] = navReady;
+            Tick();
+            check(WorkerReady(), "worker sees navigation data republished");
+
+            // VBM polls readiness and requests a path on a worker, then drops the trailing goal.
+            var pathfind = (Func<Vector3,Vector3,bool,Task<List<Vector3>>>)gates["vnavmesh.Nav.Pathfind"];
+            var start = new Vector3(2,1,2);
+            var goal = new Vector3(6,1,7);
+            var route = Task.Run(() => pathfind(start, goal, false));
+            check(SpinWait.SpinUntil(() => { Tick(); return route.IsCompleted; }, 5000), "worker path completes via framework ticks");
+            var points = route.GetAwaiter().GetResult();
+            check(points.Count >= 3 && points[0] == start && points[^1] == goal && points[^2] == goal,
+                "removing the vnavmesh goal leaves the reachable destination, not just the start");
+            points.RemoveAt(points.Count - 1);
+            session.Move(points,false);
+            check(session.Remaining.SequenceEqual([goal]), "trimmed path executes the native step once");
+            session.Stop();
             Exercise(gates, session, config, executor, check);
-            onFramework = false;
-            check(!(bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()! &&
-                  !(bool)gates["vnavmesh.SimpleMove.PathfindAndMoveTo"].DynamicInvoke(point,false)!,
-                "off-thread synchronous requests do not read or mutate Navex");
-            onFramework = true;
+            check(!WorkerReady(), "reload clears the worker snapshot until the next update");
+            Tick();
+            check(WorkerReady(), "ready after reload completes");
             ipcType.Method("Stop").Invoke(ipc,null);
-            check(!(bool)gates["vnavmesh.Nav.IsReady"].DynamicInvoke()!, "unloaded Navex stops reporting ready");
+            Tick();
+            check(!isReady() && !WorkerReady(), "unloaded Navex stops reporting ready");
         }
         check(gates.Count == 0, "IPC disposal");
         Action existing = () => {};
@@ -185,8 +234,8 @@ internal static class IpcChecks
         cts.Cancel();
         session.Tick();
         check(Read("Path.IsRunning") && (float)Call("Path.GetTolerance")! == 0.5f &&
-              (int)Call("Path.NumWaypoints")! == points.Count &&
-              ((List<Vector3>)Call("Path.ListWaypoints")!).SequenceEqual(points),"Questionable IPC sequence");
+              (int)Call("Path.NumWaypoints")! == points.Count - 1 &&
+              ((List<Vector3>)Call("Path.ListWaypoints")!).SequenceEqual(points.SkipLast(1)),"Questionable IPC sequence");
         Call("Path.SetMovementAllowed",false);
         check(!Read("Path.GetMovementAllowed"), "pause IPC");
         Call("Path.SetMovementAllowed",true);

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace NavexBridge;
 
@@ -7,7 +8,28 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
 {
     private sealed record Pending(Vector3 From, bool Fly, CancellationTokenSource Cancel,
         Task<Route> Worker, TaskCompletionSource<List<Vector3>> Completion);
-    private sealed record Candidate(Vector3 From, bool Fly, Route Route, long Created);
+    private sealed record Candidate(Vector3 From, bool Fly, Route Route, long Created)
+    {
+        // vnavmesh 1.2.3.15 NavmeshQuery.PathfindMesh appends a goal after the
+        // straight path. Keep the last navigable point even if the caller drops
+        // that goal. Use Navex's resolved end, never extend a partial route.
+        public List<Vector3> Export() => Fly
+            ? [From, .. Route.Ends]
+            : [From, .. Route.Ends, Route.Ends[^1]];
+
+        // The start and trailing goal belong to the IPC representation, not to
+        // the native plan. Callers may strip either without editing its steps.
+        public bool Matches(List<Vector3> points)
+        {
+            ReadOnlySpan<Vector3> path = CollectionsMarshal.AsSpan(points);
+            return MatchesSteps(path) || (path[0] == From && MatchesSteps(path[1..]));
+        }
+
+        private bool MatchesSteps(ReadOnlySpan<Vector3> path) => path.SequenceEqual(Route.Ends) ||
+            (!Fly && path.Length == Route.Ends.Length + 1 && path[^1] == Route.Ends[^1] &&
+             path[..^1].SequenceEqual(Route.Ends));
+    }
+
     private sealed record SimplePlan(Vector3 Target, bool Fly, float Range, int Attempt,
         CancellationTokenSource Cancel, Task<Route> Worker);
     private sealed record GroundRetry(Vector3 Target, int Attempt, long Due);
@@ -120,8 +142,9 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
                 else
                 {
                     if (cache.Count >= 32) cache.RemoveAt(0);
-                    cache.Add(new(request.From, request.Fly, route, Environment.TickCount64));
-                    request.Completion.TrySetResult([request.From, .. route.Ends]);
+                    var candidate = new Candidate(request.From, request.Fly, route, Environment.TickCount64);
+                    cache.Add(candidate);
+                    request.Completion.TrySetResult(candidate.Export());
                 }
             }
             StartNext();
@@ -139,10 +162,9 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
             throw new InvalidOperationException("Another Navex plan is active");
 
         var start = nav.Position;
-        // Questionable offsets flight starts vertically and normally removes the start from the list.
+        // Questionable can offset flight starts vertically.
         var matches = cache.Where(c => c.Fly == fly && Vector3.DistanceSquared(c.From, start) <= 4 &&
-            (points.SequenceEqual(c.Route.Ends) ||
-             (points[0] == c.From && points.Skip(1).SequenceEqual(c.Route.Ends)))).ToArray();
+            c.Matches(points)).ToArray();
         var original = matches.Length == 1 ? matches[0].Route : null;
         foreach (var c in matches) cache.Remove(c);
         var id = nav.Execute(original, points, fly, tolerance, epoch);

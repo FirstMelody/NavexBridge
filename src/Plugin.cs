@@ -25,6 +25,8 @@ public sealed class Plugin : IDalamudPlugin
     private string status = "Waiting for Navex";
     private bool hasCommand;
     private bool disposed;
+    // Worker polls must not touch the live session or block waiting for a framework tick.
+    private volatile bool workerReady;
     private bool alignCamera;
     private string CameraSetting => Path.Combine(pi.ConfigDirectory.FullName, "NavexBridge.camera");
 
@@ -93,7 +95,7 @@ public sealed class Plugin : IDalamudPlugin
             unregister.Add(p.UnregisterFunc);
         }
 
-        Func0("Nav.IsReady", IsReady);
+        Func0("Nav.IsReady", () => framework.IsInFrameworkUpdateThread ? IsReady() : workerReady);
         Func0("Nav.Reload", () => Reload("Navex.Nav.Reload"));
         Func0("Nav.Rebuild", () => Reload("Navex.Nav.Rebuild"));
         Func0("Nav.IsAutoLoad", () => Active != null && runtime!.Controls.AutoLoad);
@@ -184,6 +186,7 @@ public sealed class Plugin : IDalamudPlugin
     private bool Reload(string name)
     {
         if (Active is not { } current) return false;
+        workerReady = false;
         current.Reset(true);
         return pi.GetIpcSubscriber<bool>(name).InvokeFunc();
     }
@@ -243,6 +246,7 @@ public sealed class Plugin : IDalamudPlugin
                 log.Information(status);
             }
             session?.Tick();
+            workerReady = session != null && ready.InvokeFunc();
             if (alignCamera && session is { Running: true, MovementAllowed: true })
                 CameraAlignment.Update(session.Direction, (float)framework.UpdateDelta.TotalSeconds);
         }
@@ -257,6 +261,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Detach(bool stop)
     {
+        workerReady = false;
         var old = session;
         session = null;
         runtime = null;
@@ -269,6 +274,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (disposed) return;
         disposed = true;
+        workerReady = false;
         framework.Update -= Update;
         if (hasCommand) commands.RemoveHandler(Command);
         foreach (var cleanup in unregister) cleanup();
