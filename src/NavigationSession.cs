@@ -195,7 +195,10 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
         // ground requests, while preserving strict positive-radius semantics.
         if ((!fly && range == 0) || nav.NeedsExplicitPlan(to, fly, range))
         {
-            Stop();
+            // Callers poll Path.IsRunning right after changing the destination.
+            // Like vnavmesh, keep the old route until its replacement is ready.
+            if (Running) simple = false;
+            else Stop();
             StartSimplePlan(to, fly, range, 0);
             return true;
         }
@@ -260,13 +263,17 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
 
     private void UpdateSimplePlan(SimplePlan plan)
     {
-        if (nav.OccupiedByOther(0) || (!plan.Fly && nav.Diving)) { CancelSimplePlan(); return; }
+        if (nav.OccupiedByOther(active)) { CancelSimplePlan(); return; }
+        if (!plan.Fly && nav.Diving) { Stop(); return; }
         if (!plan.Worker.IsCompleted) return;
         simplePlan = null;
         plan.Cancel.Dispose();
-        if (plan.Worker.IsCanceled) return;
+        var previous = active;
+        active = 0;
+        if (plan.Worker.IsCanceled) { nav.Stop(previous); return; }
         if (plan.Worker.IsFaulted)
         {
+            nav.Stop(previous);
             SimpleFailure = plan.Worker.Exception!.GetBaseException().Message;
             trace(SimpleFailure);
             return;
@@ -279,6 +286,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
             (Vector3.Distance(nav.Position, route.Ends[^1]) > tolerance &&
              Vector3.DistanceSquared(route.Ends[^1], plan.Target) < Vector3.DistanceSquared(nav.Position, plan.Target))))
             active = nav.Execute(route, [.. route.Ends], plan.Fly, tolerance, epoch);
+        if (active == 0) nav.Stop(previous);
         if (active != 0 && !movementAllowed) nav.MovementAllowed = false;
         if (active != 0 && !route.IsPartial) return;
         if (!plan.Fly && plan.Range == 0)

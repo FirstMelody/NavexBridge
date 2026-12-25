@@ -12,9 +12,10 @@ internal sealed class RoutePlanner
     private readonly Type constraint;
     private readonly Dictionary<string, MethodInfo> methods = [];
     private readonly IUnifiedQueries? unified;
+    private readonly Func<object?>? activeLinks;
     public bool Unified => unified != null;
 
-    public RoutePlanner(object service, object control, Func<Type, object?> resolve)
+    public RoutePlanner(object data, object service, object control, Func<Type, object?> resolve)
     {
         this.service = service;
         allowFlight = control.GetType().Method("IsFlightZoneAllowed").CreateDelegate<Func<bool>>(control);
@@ -34,10 +35,24 @@ internal sealed class RoutePlanner
             var adapter = typeof(UnifiedQueries<,>).MakeGenericType(signature[0], signature[2]);
             unified = (IUnifiedQueries)Activator.CreateInstance(adapter, service, run, resolve)!;
             constraint = signature[0].Assembly.Require("Navex.Core.Query.AvoidanceConstraint");
+            // Newer Navex removed the condition mask. Its callers now drop links the
+            // character cannot use, such as dive points before diving is unlocked.
+            if (data.GetType().GetProperty("CurrentLinkCatalog") is { } catalog)
+            {
+                var filter = catalog.PropertyType.GetMethod("FilterActive")
+                    ?? throw new MissingMethodException(catalog.PropertyType.Name, "FilterActive");
+                var state = filter.GetParameters().Select(p => resolve(p.ParameterType)
+                    ?? throw new InvalidOperationException($"Missing Navex service {p.ParameterType}")).ToArray();
+                activeLinks = () => filter.Invoke(catalog.GetValue(data), state);
+            }
         }
     }
 
-    public Task Start(Vector3 from, Vector3 to, object mode, float range, AvoidZone? zone,
+    // Reads the character's state. Call on the framework thread, then reuse the
+    // result for retries that continue on a worker. Null means Navex has no filter.
+    public object? CaptureLinks() => activeLinks?.Invoke();
+
+    public Task Start(Vector3 from, Vector3 to, object mode, float range, AvoidZone? zone, object? links,
         CancellationToken token, bool? diving = null, bool? flying = null)
     {
         var avoid = zone is { } z ? Activator.CreateInstance(constraint, z.Center, z.Radius) : null;
@@ -50,7 +65,7 @@ internal sealed class RoutePlanner
             "Hybrid" => [from, to, allowFlight(), range, avoid, 0u, allowDive(), diving ?? false],
             _ => throw new NotSupportedException(name)
         };
-        if (unified != null) return unified.Start(name, args, token);
+        if (unified != null) return unified.Start(name, args, links, token);
         var method = methods[name];
         var request = Activator.CreateInstance(method.GetParameters()[0].ParameterType, args);
         return (Task)method.Invoke(service, [request, token])!;
@@ -58,7 +73,7 @@ internal sealed class RoutePlanner
 
     private interface IUnifiedQueries
     {
-        Task Start(string mode, object?[] args, CancellationToken token);
+        Task Start(string mode, object?[] args, object? active, CancellationToken token);
     }
 
     // 1.0 removed the three typed async entry points. Use the registered planners
@@ -71,6 +86,7 @@ internal sealed class RoutePlanner
         private readonly PropertyInfo ground = typeof(TData).Property("Ground");
         private readonly PropertyInfo flight = typeof(TData).Property("Flight");
         private readonly PropertyInfo links = typeof(TData).Property("Links");
+        private readonly MethodInfo? withLinks = typeof(TData).GetMethod("WithLinks");
         private readonly bool flightUsesLinks;
 
         public UnifiedQueries(object service, MethodInfo scheduler, Func<Type, object?> resolve)
@@ -88,26 +104,25 @@ internal sealed class RoutePlanner
             }
         }
 
-        public Task Start(string mode, object?[] args, CancellationToken token)
+        public Task Start(string mode, object?[] args, object? active, CancellationToken token)
         {
             var (planner, plan, constructor) = planners[mode];
-            // Newer Navex adds an optional ActiveConditionMask to FlightQueryRequest.
-            // Let the constructor supply defaults for trailing optional parameters only.
-            var parameters = constructor.GetParameters();
-            if (args.Length < parameters.Length)
-                args = [.. args, .. parameters.Skip(args.Length).Select(p => p.HasDefaultValue
-                    ? p.DefaultValue : throw new MissingMethodException($"Required {mode} parameter {p.Name}"))];
-            var request = constructor.Invoke(args);
+            // Navex adds and removes the optional ActiveConditionMask between releases.
+            // It is the only uint, so match it by type and keep the other arguments in order.
+            var values = new Queue<object?>(args.Where(a => a is not uint));
+            var request = constructor.Invoke([.. constructor.GetParameters().Select(p =>
+                p.ParameterType == typeof(uint) ? 0u : values.Dequeue())]);
+            if (values.Count > 0) throw new MissingMethodException($"Unsupported {mode} request");
             return run((data, cancel) =>
             {
                 object?[] parameters = mode switch
                 {
                     "Ground" => [ground.GetValue(data) ?? throw new InvalidOperationException("Ground mesh not ready"),
-                        links.GetValue(data), request, cancel],
+                        active ?? links.GetValue(data), request, cancel],
                     "Flight" when flightUsesLinks => [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"),
-                        links.GetValue(data), request, cancel],
+                        active ?? links.GetValue(data), request, cancel],
                     "Flight" => [flight.GetValue(data) ?? throw new InvalidOperationException("Flight volume not ready"), request, cancel],
-                    _ => [data, request, cancel]
+                    _ => [active == null ? data : withLinks!.Invoke(data, [active]), request, cancel]
                 };
                 return (TPath)plan.Invoke(planner, BindingFlags.DoNotWrapExceptions, null, parameters, null)!;
             }, token);

@@ -27,6 +27,12 @@ void Check(bool ok, string description)
     Console.WriteLine("PASS " + description);
     passed++;
 }
+object data = null!;
+void Publish(object?[] a)
+{
+    var m = data.GetType().GetMethod("Publish")!;
+    m.Invoke(data,m.GetParameters().Length == 2 ? [..a,null] : a);
+}
 object New(Type type, params object?[] a) => Activator.CreateInstance(type, a)!;
 Type Runtime(string type) => nav.Require("Navex.Runtime." + type);
 Type Detour(string type) => detour.Require("DotRecast.Detour." + type);
@@ -85,18 +91,19 @@ var mesh = New(Detour("DtNavMesh"));
 var status = mesh.GetType().Method("Init",meshData.GetType(),typeof(int),typeof(int)).Invoke(mesh,[meshData,4,0])!;
 Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real DotRecast mesh");
 
-var data = New(Runtime("NavDataStore"));
+data = New(Runtime("NavDataStore"));
 var terrain = New(core.Require("Navex.Core.Data.GroundNavData"),null,mesh,0,0,null);
 var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
 // An open flight region with a real graph for avoidance queries.
 var volume = New(core.Require("Navex.Core.Data.Flight.FlightVolume"),Vector3.Zero,1f,1f,
     1,1,1,new int[1],Array.Empty<int>(),Array.Empty<ulong>());
 var buildGraph = core.Require("Navex.Core.Build.Flight.FlightGraphBuilder").GetMethod("Build")!;
-var graph = buildGraph.Invoke(null,buildGraph.GetParameters().Length == 3
-    ? [volume,null,CancellationToken.None] : [volume,null,CancellationToken.None,1,null]);
+var graph = buildGraph.Invoke(null,buildGraph.GetParameters().Select(p =>
+    p.ParameterType.IsInstanceOfType(volume) ? volume : p.ParameterType == typeof(CancellationToken) ? CancellationToken.None :
+    p.HasDefaultValue && p.DefaultValue is not null ? p.DefaultValue : p.ParameterType == typeof(int) ? 1 : (object?)null).ToArray());
 var airspace = New(core.Require("Navex.Core.Data.FlightNavData"),null,volume,graph);
 var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,airspace,links);
-data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
+Publish([snapshot]);
 using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
 var planner = New(core.Require("Navex.Core.Query.Ground.GroundPlanner"));
 var flightPlanner = New(core.Require("Navex.Core.Query.Flight.FlightPlanner"));
@@ -126,7 +133,8 @@ void Stop()
     exec.IsRunning = false;
     exec.CurrentPlanID = 0;
 }
-object? Resolve(Type type) => new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType);
+object? Resolve(Type type) => new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType) ??
+    (type.Name is "GameControlService" or "GameWorldState" ? System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type) : null);
 var control = new GameControl(exec);
 var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop,Resolve)
 {
@@ -279,6 +287,11 @@ using (context.EnterContextualReflection())
     var justAbove = end + Vector3.UnitY * 0.1f;
     object InvokeExecutor(string name, params object[] values) =>
         executorType.GetMethod(name,BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(executor,values)!;
+    // Newer Navex moved the arrival rules out of the executor.
+    if (nav.GetType("Navex.Runtime.Execution.StepArrivalEvaluator") is { } evaluator)
+        Check(!(bool)evaluator.GetMethod("IsStepReached")!.Invoke(null,[gameControl,landing,null,justAbove,justAbove,true])!,
+            "Navex does not finish landing while airborne");
+    else
     Check(!(bool)InvokeExecutor("IsStepReached",landing,justAbove,justAbove,true) &&
           ((Vector3)InvokeExecutor("ResolveDriveTarget",landing,justAbove)).Y < end.Y,
         "Navex keeps descending while airborne inside the normal arrival tolerance");
@@ -389,6 +402,28 @@ Check(session.Simple(end,false,1,(v,m,r) => { exec.IsRunning = false; return exe
 exec.IsRunning = true;
 Check(session.Running && !session.SimplePending,"SimpleMove execution");
 session.Stop();
+// Issue 1: callers poll Path.IsRunning right after changing the destination.
+session.Move([end],false);
+var oldRoute = exec.CurrentPlanID;
+var turn = Vector3.Lerp(start,end,0.5f);
+Check(session.Simple(turn,false,0,UnexpectedMove) && session.Running && session.SimplePending &&
+      exec.CurrentPlanID == oldRoute, "retarget keeps following the old route while planning");
+FinishSimple();
+Check(session.Running && exec.CurrentPlanID != oldRoute && session.Remaining[^1] == turn, "retarget switches to the new route");
+session.Simple(end,false,0,UnexpectedMove);
+session.Stop();
+session.Tick();
+Check(!session.Running && !session.SimplePending && exec.CurrentPlanID == 0, "stop during retarget cancels both routes");
+session.Move([end],false);
+session.Simple(new(1000,1000,1000),false,0,UnexpectedMove);
+Check(SpinWait.SpinUntil(() => { session.Tick(); return !session.Running; },5000), "failed retarget stops the outdated route");
+session.Stop();
+session.Move([end],false);
+session.Simple(turn,false,0,UnexpectedMove);
+exec.CurrentPlanID = 9999;
+session.Tick();
+Check(!session.SimplePending && exec.CurrentPlanID == 9999, "retarget yields to another plugin");
+Stop();
 var bad = Finish(session.Plan(start,new(1000,1000,1000),false,default));
 Check(bad.Count == 0,"failed plans do not export a fake start");
 Check(backend.Nearest(new(5,10.9f,5), 1, 8, true)?.Y == 11, "nearest ground point");
@@ -440,7 +475,7 @@ var islandMesh = New(Detour("DtNavMesh"));
 var islands = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
 islandMesh.GetType().Method("Init",islands.GetType(),typeof(int),typeof(int)).Invoke(islandMesh,[islands,4,0]);
 var islandGround = New(terrain.GetType(),null,islandMesh,0,0,null);
-data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"island",islandGround,null,links)]);
+Publish([New(snapshot.GetType(),"island",islandGround,null,links)]);
 var npc = new Vector3(12.25f,1,2.5f);
 var closer = Finish(session.Plan(start,npc,false,default));
 Check(closer.Count >= 3 && closer[0] == start && closer[^2] == closer[^1] && closer[^1] == new Vector3(10,1,2.5f) &&
@@ -519,7 +554,7 @@ Check(SpinWait.SpinUntil(() => { now += 5000; session.Tick(); return Advance() |
       session.SimpleFailure != null && !session.Running, "unreachable goal exhausts bounded retries without phantom movement");
 player.ReferencePosition = start;
 session.Stop();
-data.GetType().GetMethod("Publish")!.Invoke(data,[snapshot]);
+Publish([snapshot]);
 // Replay AutoDuty's repeated boss-target polling against an unreachable target.
 // This fixture has no dungeon geometry, so this tests the failure protocol only.
 var boss = new Vector3(660,-15,-139);
@@ -615,15 +650,59 @@ var staleId = new PathCodec(store).Execute(exec.Path!,end,backend.Epoch()-1,_ =>
 Check(staleId == 0, "reject external route on epoch mismatch");
 if (unified)
 {
-    var diveLayer = New(core.Require("Navex.Core.Data.Ground.DiveLayerData"),0f,0f,12f,1,1,new[]{6f},new[]{5f});
+    var diveType = core.Require("Navex.Core.Data.Ground.DiveLayerData");
+    // Newer Navex also stores the water ceiling.
+    var diveLayer = diveType.GetConstructors().Any(c => c.GetParameters().Length == 8)
+        ? New(diveType,0f,0f,12f,1,1,new[]{6f},new[]{5f},new[]{5f})
+        : New(diveType,0f,0f,12f,1,1,new[]{6f},new[]{5f});
     var water = New(terrain.GetType(),null,mesh,0,0,diveLayer);
-    data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"water",water,airspace,links)]);
+    Publish([New(snapshot.GetType(),"water",water,airspace,links)]);
     exec.IsDiving = true;
     player.ReferencePosition = start;
     var dive = Finish(session.Plan(start,end,true,default));
     session.Move([..dive.Skip(1)],true);
     Check(log.Last().Contains("native") && Actions().SequenceEqual(["DiveMove"]), "1.0 underwater hybrid path");
     session.Stop();
+}
+if (data.GetType().GetProperty("CurrentLinkCatalog") is { } catalogProperty)
+{
+    // One link joins the lower floor to the otherwise disconnected floor above it.
+    var descriptorType = nav.Require("Navex.Game.Scene.Links.SceneLinkDescriptor");
+    var kind = Enum.Parse(core.Require("Navex.Core.Data.LogicalLinkKind"),"Teleport");
+    var domain = Enum.Parse(core.Require("Navex.Core.Data.NavigationDomainMask"),"Ground");
+    var linkType = core.Require("Navex.Core.Data.LogicalLink");
+    Vector3 below = new(3,1,3), above = new(3,6,3);
+    var allLinks = Array.CreateInstance(linkType,1);
+    allLinks.SetValue(New(linkType,1,below,above,kind,false,1f,0f,domain),0);
+    var linkSet = New(links!.GetType(),allLinks);
+    var unlocked = false;
+    var checks = 0;
+    var mainThread = Environment.CurrentManagedThreadId;
+    object condition;
+    using (context.EnterContextualReflection())
+        condition = DispatchProxy.Create(nav.Require("Navex.Game.Scene.Links.Abstracts.ILinkCondition"),typeof(Proxy));
+    ((Proxy)condition).Handler = (_,_) =>
+    {
+        if (Environment.CurrentManagedThreadId != mainThread) throw new Exception("link condition read off the framework thread");
+        checks++;
+        return unlocked;
+    };
+    var descriptors = (System.Collections.IDictionary)New(typeof(Dictionary<,>).MakeGenericType(typeof(int),descriptorType));
+    descriptors.Add(1,New(descriptorType,"test",below,above,kind,domain,false,1f,0f,condition,null));
+    var linkedCatalog = New(catalogProperty.PropertyType,descriptors,linkSet);
+    data.GetType().GetMethod("Publish")!.Invoke(data,[New(snapshot.GetType(),"links",terrain,null,linkSet),linkedCatalog]);
+    exec.IsDiving = exec.IsFlying = false;
+    player.ReferencePosition = start;
+    foreach (var fly in new[]{false,true})
+    {
+        unlocked = false;
+        checks = 0;
+        var locked = Finish(session.Plan(start,high,fly,default));
+        Check(checks > 0 && locked.All(p => p.Y < 6), $"locked link is not used, fly={fly}");
+        unlocked = true;
+        Check(Finish(session.Plan(start,high,fly,default)) is { Count: > 1 } open && open[^1] == high,
+            $"unlocked link is used, fly={fly}");
+    }
 }
 Console.WriteLine($"{passed} passed");
 

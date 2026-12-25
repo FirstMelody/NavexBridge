@@ -32,6 +32,7 @@ jobs:
           Set-Location $env:RUNNER_TEMP
           Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-17-03/latest.7z' 'dalamud.7z' 'B33C3AC1F64B77B21256242F9891F264C95A3056D3B6577E8357D695A70DC47D'
           $versions = @{
+            '1.0.3.0' = '67DB5DFB16CAF7EAF42884110C3B7DB13AE0A6E4E32954E55692AE64D72DD93F'
             '1.0.0.0' = '91EAA82A7A13753971BA1D8E9746CDECE4151883F6FB8EDF1A4F2AA3151F4A28'
             '0.9.5.0' = '5B053BD67E4D901D4023AFC3462448773110BF883F597FD64BF53DB5D3931FA2'
             '0.9.4.0' = 'B02A192DDD73D0FDC8FC56C0E98DC732C396BF42A75749E227AAC1F8363F4876'
@@ -48,8 +49,8 @@ jobs:
       - name: Build, test and package
         shell: pwsh
         run: |
-          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.0.0" -DalamudDir "$env:RUNNER_TEMP/dalamud"
-          foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-0.*') {
+          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.3.0" -DalamudDir "$env:RUNNER_TEMP/dalamud"
+          foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-*' | Where-Object Name -ne 'navex-1.0.3.0') {
             Write-Host "Testing $($legacy.Name)"
             dotnet tests/bin/Release/net10.0-windows/NavexBridge.Tests.dll $legacy.FullName "$env:RUNNER_TEMP/dalamud"
             if ($LASTEXITCODE) { throw "Integration tests failed for $($legacy.Name)" }

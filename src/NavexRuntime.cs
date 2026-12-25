@@ -83,7 +83,7 @@ internal sealed class NavexRuntime
         running = executor.Getter<bool>("IsRunning");
         allowed = executor.Getter<bool>("MovementAllowed");
         setAllowed = executor.GetType().Property("MovementAllowed").SetMethod!.CreateDelegate<Action<bool>>(executor);
-        planner = new(service, control, resolve);
+        planner = new(data, service, control, resolve);
         remaining = executor.Getter<List<Vector3>>("Waypoints");
         activePath = executor.GetType().Method("GetActivePath").CreateDelegate<Func<object?>>(executor);
         activeIndex = executor.GetType().Method("GetActiveStepIndex").CreateDelegate<Func<int>>(executor);
@@ -155,6 +155,7 @@ internal sealed class NavexRuntime
         var land = fly && !dive && GroundTarget(to, range);
         object mode = !fly ? groundMode : dive || land ? hybridMode : flightMode;
         var epoch = Epoch();
+        var links = planner.CaptureLinks();
         if (!fly && inFlight && !inDive && nearPlayer)
         {
             if (LandingBelow(from) is not { } touchdown) return paths.NoLanding(to, range);
@@ -163,16 +164,16 @@ internal sealed class NavexRuntime
         if (avoid is not { Radius: > 0 } zone)
         {
             var task = dive && !planner.Unified ? (Task)planAsync.Invoke(service, [from, to, mode, range, token])!
-                : planner.Start(from, to, mode, range, null, token, nearPlayer ? inDive : null, nearPlayer ? inFlight : null);
+                : planner.Start(from, to, mode, range, null, links, token, nearPlayer ? inDive : null, nearPlayer ? inFlight : null);
             var route = await ReadRoute(task, !fly && range == 0 ? from : null).ConfigureAwait(false);
             if (!route.IsPartial) return route;
-            return await RefineGround(route, from, to, epoch, token).ConfigureAwait(false);
+            return await RefineGround(route, from, to, links, epoch, token).ConfigureAwait(false);
         }
 
         // Navex treats avoidance as a cost. On a large convex polygon it may still pick a straight line.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
-        var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, budget.Token,
+        var direct = await ReadRoute(planner.Start(from, to, mode, range, zone, links, budget.Token,
             nearPlayer ? inDive : null, nearPlayer ? inFlight : null)).ConfigureAwait(false);
         if (zone.Clear(from, direct.Ends, fly)) return direct;
         // Retry only pure mesh / volume searches off-thread. A landing can keep
@@ -191,10 +192,10 @@ internal sealed class NavexRuntime
             if (!zone.Clear(from, [via, to], fly)) continue;
             budget.Token.ThrowIfCancellationRequested();
             if (epoch != Epoch()) throw new OperationCanceledException();
-            var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, budget.Token)).ConfigureAwait(false);
+            var first = await ReadRoute(planner.Start(from, via, mode, 0, zone, links, budget.Token)).ConfigureAwait(false);
             if (first.Ends.Length == 0 || !zone.Clear(from, first.Ends, fly)) continue;
             if (epoch != Epoch()) throw new OperationCanceledException();
-            var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, budget.Token)).ConfigureAwait(false);
+            var second = await ReadRoute(planner.Start(first.Ends[^1], to, mode, range, zone, links, budget.Token)).ConfigureAwait(false);
             if (second.Ends.Length == 0 || !zone.Clear(first.Ends[^1], second.Ends, fly)) continue;
             if (descent != null && second.Ends[^1] != to) continue;
             var joined = paths.Join(first, second, to, fly, range);
@@ -203,7 +204,7 @@ internal sealed class NavexRuntime
         return new(direct.Path, []);
     }
 
-    private async Task<Route> RefineGround(Route partial, Vector3 from, Vector3 to, long epoch, CancellationToken token)
+    private async Task<Route> RefineGround(Route partial, Vector3 from, Vector3 to, object? links, long epoch, CancellationToken token)
     {
         void CheckScene()
         {
@@ -223,7 +224,7 @@ internal sealed class NavexRuntime
             // A projected point is only a candidate. Ask Navex for a complete native
             // path from the original start, never append an unchecked straight segment.
             CheckScene();
-            var retry = await ReadRoute(planner.Start(from, candidate, groundMode, 0, null, token))
+            var retry = await ReadRoute(planner.Start(from, candidate, groundMode, 0, null, links, token))
                 .ConfigureAwait(false);
             CheckScene();
             if (retry.Ends.Length == 0 || !Closer(retry.Ends[^1])) return partial;
