@@ -23,6 +23,7 @@ public sealed class Plugin : IDalamudPlugin
     private NavexRuntime? runtime;
     private long nextAttempt;
     private string status = "Waiting for Navex";
+    private string? lastFailure;
     private bool hasCommand;
     private bool disposed;
     // Worker polls must not touch the live session or block waiting for a framework tick.
@@ -230,6 +231,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        IExposedPlugin? plugin = target;
         try
         {
             if (session != null && Active == null) Detach(false);
@@ -237,11 +239,12 @@ public sealed class Plugin : IDalamudPlugin
             {
                 nextAttempt = Environment.TickCount64 + 1000;
                 if (!ready.HasFunction) return;
-                var plugin = pi.InstalledPlugins.FirstOrDefault(p => p.InternalName == "Navex" && p.IsLoaded);
+                plugin = pi.InstalledPlugins.FirstOrDefault(p => p.InternalName == "Navex" && p.IsLoaded);
                 if (plugin == null) return;
                 runtime = NavexRuntime.Bind(plugin, pi);
                 session = new(runtime, message => log.Debug(message));
                 target = plugin;
+                lastFailure = null;
                 status = $"Navex {plugin.Version} bound";
                 log.Information(status);
             }
@@ -254,8 +257,10 @@ public sealed class Plugin : IDalamudPlugin
         {
             Detach(Active != null);
             nextAttempt = Environment.TickCount64 + 10000;
-            status = "Navex binding failed. Check Dalamud log.";
-            log.Error(ex, status);
+            status = $"Navex {plugin?.Version} failed: {ex.GetBaseException().Message}";
+            // An incompatible version fails the same way on every retry. Report it once.
+            if (status != lastFailure) log.Error(ex, status);
+            lastFailure = status;
         }
     }
 

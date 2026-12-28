@@ -8,12 +8,17 @@ namespace NavexBridge;
 internal sealed class PathCodec
 {
     private readonly object store;
-    private readonly MethodInfo create, complete;
+    private readonly MethodInfo create, complete, finish;
     private readonly Type stepType;
-    private readonly ConstructorInfo stepCtor, pathCtor;
-    private readonly object walk, fly, dive, land, groundMode, flightMode, success;
-    private readonly PropertyInfo succeeded, steps, end;
+    private readonly RecordShape step, route;
+    private readonly object walk, fly, dive, land, groundMode, flightMode, success, arrived;
+    private readonly PropertyInfo succeeded, steps, end, action;
+    private readonly PropertyInfo? radius;
     private readonly Action<ulong> release;
+
+    // Navex up to 1.0.6 kept an arrival radius on every step. Later versions apply the requested
+    // radius while planning and stop within centimetres of the last point.
+    public bool HasStepTolerance => radius != null;
 
     public PathCodec(object store)
     {
@@ -27,21 +32,37 @@ internal sealed class PathCodec
         steps = pathType.Property("Steps");
         stepType = steps.PropertyType.GetGenericArguments().Single();
         end = stepType.Property("End");
-        var action = stepType.Property("Action").PropertyType;
+        action = stepType.Property("Action");
+        radius = stepType.GetProperty("Tolerance");
+        var kind = action.PropertyType;
         var mode = pathType.Property("RequestedMode").PropertyType;
         var status = pathType.Property("Status").PropertyType;
-        walk = Enum.Parse(action, "Walk");
-        fly = Enum.Parse(action, "Fly");
-        dive = Enum.Parse(action, "DiveMove");
-        land = Enum.Parse(action, "Land");
+        walk = Enum.Parse(kind, "Walk");
+        fly = Enum.Parse(kind, "Fly");
+        dive = Enum.Parse(kind, "DiveMove");
+        land = Enum.Parse(kind, "Land");
         success = Enum.Parse(status, "Complete");
         groundMode = Enum.Parse(mode, "Ground");
         flightMode = Enum.Parse(mode, "Flight");
-        stepCtor = stepType.GetConstructor([action, typeof(Vector3), typeof(Vector3), typeof(float), typeof(int)])
-            ?? throw new MissingMethodException("NavigationStep constructor");
-        pathCtor = pathType.GetConstructor([status, mode, typeof(Vector3), typeof(Vector3), typeof(float), steps.PropertyType])
-            ?? throw new MissingMethodException("NavigationPath constructor");
+        step = new(stepType, ["Action", "Start", "End"], "Tolerance");
+        route = new(pathType, ["Status", "RequestedMode", "RequestedDestination", "FinalDestination",
+            "DestinationTolerance", "Steps"]);
+        finish = t.GetMethod("CompleteExecution") ?? throw new MissingMethodException("CompleteExecution");
+        arrived = Enum.Parse(finish.GetParameters()[1].ParameterType, "Arrived");
     }
+
+    private object Step(object kind, Vector3 from, Vector3 to, float tolerance) =>
+        step.Create(("Action", kind), ("Start", from), ("End", to), ("Tolerance", tolerance));
+
+    private object Path(object mode, Vector3 requested, Vector3 final, float range, object source) =>
+        route.Create(("Status", success), ("RequestedMode", mode), ("RequestedDestination", requested),
+            ("FinalDestination", final), ("DestinationTolerance", range), ("Steps", source));
+
+    private object[] Steps(object path) => ((IEnumerable)steps.GetValue(path)!).Cast<object>().ToArray();
+
+    private static float Range(object path) => (float)path.GetType().Property("DestinationTolerance").GetValue(path)!;
+
+    public void Finish(ulong id) => finish.Invoke(store, [id, arrived]);
 
     public Vector3[] Export(object path)
     {
@@ -69,7 +90,7 @@ internal sealed class PathCodec
             points.Length > 0 && points[^1] == last &&
             Vector3.DistanceSquared(last, target) < Vector3.DistanceSquared(start, target))
         {
-            var segment = pathCtor.Invoke([success, groundMode, last, last, 0f, source]);
+            var segment = Path(groundMode, last, last, 0, source);
             return new(segment, points, $"{detail}, using reachable endpoint", IsPartial: true);
         }
         return new(path, [], $"{detail}, rejected");
@@ -80,14 +101,13 @@ internal sealed class PathCodec
     public Route? LandingTail(Route route)
     {
         if (route.Ends.Length < 2) return null;
-        var action = stepType.Property("Action");
-        var source = ((IEnumerable)steps.GetValue(route.Path)!).Cast<object>().ToArray();
+        var source = Steps(route.Path);
         if (!land.Equals(action.GetValue(source[^1])) ||
             source.SkipLast(1).Any(step => !fly.Equals(action.GetValue(step)))) return null;
         var tail = Array.CreateInstance(stepType, 1);
         tail.SetValue(source[^1], 0);
         var target = route.Ends[^1];
-        return new(pathCtor.Invoke([success, flightMode, target, target, 0f, tail]), [target]);
+        return new(Path(flightMode, target, target, 0, tail), [target]);
     }
 
     public Route Join(Route a, Route b, Vector3 destination, bool flying, float range)
@@ -96,20 +116,17 @@ internal sealed class PathCodec
         int i = 0;
         foreach (var path in new[] { a.Path, b.Path })
             foreach (var step in (IEnumerable)steps.GetValue(path)!) array.SetValue(step, i++);
-        var combined = pathCtor.Invoke([success, flying ? flightMode : groundMode, destination,
-            b.Ends[^1], range, array]);
+        var combined = Path(flying ? flightMode : groundMode, destination, b.Ends[^1], range, array);
         return new(combined, [.. a.Ends, .. b.Ends]);
     }
 
     public object WithTolerance(object path, float tolerance)
     {
         // NavigationStep is a value type. Edit boxed copies so the cached native plan stays untouched.
-        var source = ((IEnumerable)steps.GetValue(path)!).Cast<object>().ToArray();
+        var source = Steps(path);
         var adjusted = Array.CreateInstance(stepType, source.Length);
         for (int i = 0; i < source.Length; i++) adjusted.SetValue(source[i], i);
-        object Read(string key) => path.GetType().Property(key).GetValue(path)!;
-        var copy = pathCtor.Invoke([Read("Status"), Read("RequestedMode"), Read("RequestedDestination"),
-            Read("FinalDestination"), Read("DestinationTolerance"), adjusted]);
+        var copy = route.Copy(path, ("Steps", adjusted));
         SetTolerance(copy, tolerance, true);
         return copy;
     }
@@ -120,10 +137,9 @@ internal sealed class PathCodec
     // belongs to the final step and is independent of the path-following tolerance.
     public void SetTolerance(object path, float tolerance, bool native)
     {
+        if (radius == null) return;
         var adjusted = (Array)steps.GetValue(path)!;
-        var preserveLast = native && (float)path.GetType().Property("DestinationTolerance").GetValue(path)! > 0;
-        var action = stepType.Property("Action");
-        var radius = stepType.Property("Tolerance");
+        var preserveLast = native && Range(path) > 0;
         for (int i = 0; i < adjusted.Length - (preserveLast ? 1 : 0); i++)
         {
             var step = adjusted.GetValue(i)!;
@@ -133,6 +149,15 @@ internal sealed class PathCodec
         }
     }
 
+    // The last action when the follow tolerance also decides the arrival, by the same rule as above.
+    // Null leaves it to Navex: a radius requested by the caller, a landing, a jump or a dive transition.
+    public string? ToleranceAction(object path, bool native)
+    {
+        if ((native && Range(path) > 0) || Steps(path) is not [.., var last]) return null;
+        var name = action.GetValue(last)!.ToString();
+        return name is "Walk" or "Fly" or "DiveMove" ? name : null;
+    }
+
     public bool IsGround(object path)
     {
         var mode = path.GetType().Property("RequestedMode").GetValue(path);
@@ -140,24 +165,22 @@ internal sealed class PathCodec
         // Navex 1.0 keeps RequestedMode=Hybrid even after falling back to walking.
         if (mode?.ToString() != "Hybrid") return false;
         var first = ((IEnumerable)steps.GetValue(path)!).Cast<object>().FirstOrDefault();
-        return first != null && stepType.Property("Action").GetValue(first)?.ToString() is "Walk" or "Jump" or "Drop";
+        return first != null && action.GetValue(first)?.ToString() is "Walk" or "Jump" or "Drop";
     }
 
     public Route NoLanding(Vector3 to, float range)
     {
-        var failed = pathCtor.DeclaringType!.GetMethod("Failed")!.Invoke(null, [groundMode, to, range])!;
+        var failed = succeeded.DeclaringType!.GetMethod("Failed")!.Invoke(null, [groundMode, to, range])!;
         return new(failed, [], "No reachable landing surface below the player");
     }
 
     public object PrependLanding(object path, Vector3 start, Vector3 touchdown)
     {
-        var source = ((IEnumerable)steps.GetValue(path)!).Cast<object>().ToArray();
+        var source = Steps(path);
         var array = Array.CreateInstance(stepType, source.Length + 1);
-        array.SetValue(stepCtor.Invoke([land, start, touchdown, 0f, 0]), 0);
+        array.SetValue(Step(land, start, touchdown, 0), 0);
         for (int i = 0; i < source.Length; i++) array.SetValue(source[i], i + 1);
-        object Read(string key) => path.GetType().Property(key).GetValue(path)!;
-        return pathCtor.Invoke([Read("Status"), groundMode, Read("RequestedDestination"),
-            Read("FinalDestination"), Read("DestinationTolerance"), array]);
+        return route.Copy(path, ("RequestedMode", groundMode), ("Steps", array));
     }
 
     public object Import(Vector3 start, List<Vector3> points, bool flying, bool diving, float tolerance,
@@ -169,15 +192,15 @@ internal sealed class PathCodec
             points[^2].X == points[^1].X && points[^2].Z == points[^1].Z;
         var count = descent ? points.Count - 1 : points.Count;
         var array = Array.CreateInstance(stepType, count + (landAtEnd ? 1 : 0));
-        var action = flying ? (diving ? dive : fly) : walk;
+        var kind = flying ? (diving ? dive : fly) : walk;
         for (var i = 0; i < count; ++i)
         {
-            array.SetValue(stepCtor.Invoke([action, start, points[i], tolerance, 0]), i);
+            array.SetValue(Step(kind, start, points[i], tolerance), i);
             start = points[i];
         }
         // A positive final Land tolerance lets Navex report arrival while still flying.
-        if (landAtEnd) array.SetValue(stepCtor.Invoke([land, start, points[^1], 0f, 0]), count);
-        return pathCtor.Invoke([success, flying ? flightMode : groundMode, points[^1], points[^1], tolerance, array]);
+        if (landAtEnd) array.SetValue(Step(land, start, points[^1], 0), count);
+        return Path(flying ? flightMode : groundMode, points[^1], points[^1], tolerance, array);
     }
 
     // Use a real plan ID so the regular Move and Plan IPC state stays consistent.

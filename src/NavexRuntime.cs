@@ -92,7 +92,7 @@ internal sealed class NavexRuntime
             .CreateDelegate<Func<Vector3, float, bool>>(service);
         planAsync = service.GetType().GetMethod("PlanAsync") ?? throw new MissingMethodException("PlanAsync");
         result = planAsync.ReturnType.Property("Result");
-        var mode = planAsync.GetParameters()[2].ParameterType;
+        var mode = planAsync.GetParameters().Single(p => p.ParameterType.IsEnum).ParameterType;
         groundMode = Enum.Parse(mode, "Ground");
         flightMode = Enum.Parse(mode, "Flight");
         hybridMode = Enum.Parse(mode, "Hybrid");
@@ -264,6 +264,26 @@ internal sealed class NavexRuntime
             nativePath = original != null;
         }
         return id;
+    }
+
+    // Newer Navex has no follow tolerance and walks on to the exact last point, which may lie inside
+    // an NPC or an object. Finish the bridge's own route the way step radii used to.
+    public void FinishWithin(ulong id, float tolerance)
+    {
+        if (paths.HasStepTolerance || ownedPath == null || RemainingCount(id) != 1 || !MovementAllowed ||
+            !ReferenceEquals(activePath(), ownedPath) || paths.ToleranceAction(ownedPath, nativePath) is not { } action ||
+            remaining() is not [var end]) return;
+        var offset = Position - end;
+        if (action == "Walk")
+        {
+            // Within one climbable step, so a point on another floor never counts.
+            if (flying() || MathF.Abs(offset.Y) > 0.5f) return;
+            offset.Y = 0;
+        }
+        if (offset.LengthSquared() > tolerance * tolerance) return;
+        // Record the arrival first. Stop leaves a finished plan alone, but marks a running one as canceled.
+        paths.Finish(id);
+        Stop(id);
     }
 
     public void UpdateTolerance(ulong id, float tolerance)

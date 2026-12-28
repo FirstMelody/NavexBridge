@@ -99,10 +99,9 @@ internal static class IpcChecks
             // Run Navex's actual IPC registrations in its own load context, with no live game calls.
             var navPi = DispatchProxy.Create(dalamud.Require("Dalamud.Plugin.IDalamudPluginInterface"),typeof(Proxy));
             ((Proxy)navPi).Handler = InterfaceCall;
-            var loader = Activator.CreateInstance(nav.Require("Navex.Runtime.NavDataLoader"),
-                null,null,null,data,null,null,service,null,null,null,null);
+            var loader = Fixture.Wire(nav.Require("Navex.Runtime.NavDataLoader"),data,service);
             var ipcType = nav.Require("Navex.Integration.PluginIPC");
-            var ipc = Activator.CreateInstance(ipcType,navPi,data,loader,service,store,null);
+            var ipc = Fixture.Wire(ipcType,navPi,data,loader,service,store);
             ipcType.Method("Start").Invoke(ipc,null);
             void Input<T>(string suffix) => check(gates["Navex." + suffix] is T, "Navex." + suffix);
             foreach (var name in new[]{"Nav.IsReady","Nav.IsGroundReady","Nav.IsFlightSupported","Nav.Reload","Nav.Rebuild"})
@@ -247,13 +246,15 @@ internal static class IpcChecks
         check((int)Call("Path.NumWaypoints")! == 1,"AutoDuty sees one remaining waypoint");
         Call("Path.SetTolerance",2f);
         var steps = (Array)executor.Path!.GetType().Property("Steps").GetValue(executor.Path)!;
-        float FinalTolerance() => (float)steps.GetValue(1)!.GetType().Property("Tolerance").GetValue(steps.GetValue(1))!;
-        check(FinalTolerance() == 2f,"live IPC updates last waypoint");
+        // Null once Navex drops the radius from its steps. The session then applies it on arrival.
+        var radius = steps.GetType().GetElementType()!.GetProperty("Tolerance");
+        bool FinalTolerance(float expected) => radius == null || (float)radius.GetValue(steps.GetValue(1))! == expected;
+        check(FinalTolerance(2) && (float)Call("Path.GetTolerance")! == 2,"live IPC updates last waypoint");
         executor.CurrentPlanID = 98765;
         Call("Path.SetTolerance",0.25f);
         Call("Path.SetMovementAllowed",false);
         Call("Path.Stop");
-        check(executor.CurrentPlanID == 98765 && executor.MovementAllowed && FinalTolerance() == 2 &&
+        check(executor.CurrentPlanID == 98765 && executor.MovementAllowed && FinalTolerance(2) &&
               !(bool)Call("SimpleMove.PathfindAndMoveTo",to,false)!,"foreign plan protected from IPC writes");
         executor.CurrentPlanID = 0;
         executor.IsRunning = false;

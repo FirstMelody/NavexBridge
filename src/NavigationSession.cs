@@ -119,6 +119,7 @@ internal sealed class NavigationSession(NavexRuntime nav, Action<string> trace, 
     {
         CheckScene();
         if (nav.Owns(active)) movementAllowed = nav.MovementAllowed;
+        nav.FinishWithin(active, tolerance);
         if (retry is { } next) UpdateRetry(next);
         if (simplePlan is { } plan) UpdateSimplePlan(plan);
         cache.RemoveAll(c => Environment.TickCount64 - c.Created > 30000);

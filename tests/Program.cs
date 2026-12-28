@@ -34,6 +34,10 @@ void Publish(object?[] a)
     m.Invoke(data,m.GetParameters().Length == 2 ? [..a,null] : a);
 }
 object New(Type type, params object?[] a) => Activator.CreateInstance(type, a)!;
+// Fixtures name only what they care about, so unrelated constructor changes in Navex do not break them.
+object Named(Type type, params (string Name, object? Value)[] values) => Fixture.Build(type,
+    p => values.FirstOrDefault(v => v.Name.Equals(p.Name, StringComparison.OrdinalIgnoreCase)).Value);
+object Wire(Type type, params object?[] services) => Fixture.Wire(type, services);
 Type Runtime(string type) => nav.Require("Navex.Runtime." + type);
 Type Detour(string type) => detour.Require("DotRecast.Detour." + type);
 bool HasField(Type type, string name) => type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic) != null;
@@ -60,6 +64,24 @@ foreach (var property in new[]{"AutoLoadNavmesh","EnableDTR"})
           p.PropertyType == typeof(bool), property + " setting");
 Check(configType.Method("Save").ReturnType == typeof(void) &&
     nav.Require("Navex.UI.Windows.MainWindow").Property("IsOpen") is { CanRead: true, CanWrite: true }, "save and window bindings");
+
+// Upstream changes that must not matter, and those that must be named while binding.
+var extended = new RecordShape(typeof(ExtendedStep),["Action","Start"],"Tolerance");
+var original = new ExtendedStep("Walk",Vector3.One,7,"kept");
+Check(!extended.Has("Tolerance") && extended.Create(("Start",Vector3.One),("Tolerance",2f),("Action","Fly")) is
+    ExtendedStep { Action: "Fly", LinkID: 3, Note: null }, "removed optional and added defaulted members need no update");
+Check(extended.Copy(original,("Action","Land")).Equals(original with { Action = "Land" }), "copies keep unknown members");
+string Failure(Action bind)
+{
+    try { bind(); return ""; }
+    catch (Exception ex) when (ex is MissingMemberException or TypeLoadException) { return ex.Message; }
+}
+Check(Failure(() => _ = new RecordShape(typeof(ExtendedStep),["Action","Start","End"])).Contains("no longer has End"),
+    "a removed required member fails while binding");
+Check(Failure(() => _ = new RecordShape(typeof(ExtendedStep),["Action"])).Contains("now requires Start"),
+    "a new mandatory member fails while binding");
+Check(core.Require("Navex.Old.Place.NavigationPath").FullName!.EndsWith(".NavigationPath") &&
+    Failure(() => core.Require("Navex.Core.Plan.Missing")).Contains("Missing not found"), "types are found after a namespace move");
 
 // Three stacked walkable surfaces, with the top one marked unreachable.
 var pars = New(Detour("DtNavMeshCreateParams"));
@@ -92,7 +114,7 @@ var status = mesh.GetType().Method("Init",meshData.GetType(),typeof(int),typeof(
 Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real DotRecast mesh");
 
 data = New(Runtime("NavDataStore"));
-var terrain = New(core.Require("Navex.Core.Data.GroundNavData"),null,mesh,0,0,null);
+var terrain = Named(core.Require("Navex.Core.Data.GroundNavData"),("mesh",mesh));
 var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
 // An open flight region with a real graph for avoidance queries.
 var volume = New(core.Require("Navex.Core.Data.Flight.FlightVolume"),Vector3.Zero,1f,1f,
@@ -101,7 +123,7 @@ var buildGraph = core.Require("Navex.Core.Build.Flight.FlightGraphBuilder").GetM
 var graph = buildGraph.Invoke(null,buildGraph.GetParameters().Select(p =>
     p.ParameterType.IsInstanceOfType(volume) ? volume : p.ParameterType == typeof(CancellationToken) ? CancellationToken.None :
     p.HasDefaultValue && p.DefaultValue is not null ? p.DefaultValue : p.ParameterType == typeof(int) ? 1 : (object?)null).ToArray());
-var airspace = New(core.Require("Navex.Core.Data.FlightNavData"),null,volume,graph);
+var airspace = Named(core.Require("Navex.Core.Data.FlightNavData"),("volume",volume),("graph",graph));
 var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,airspace,links);
 Publish([snapshot]);
 using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
@@ -110,9 +132,12 @@ var flightPlanner = New(core.Require("Navex.Core.Query.Flight.FlightPlanner"));
 var groundQuery = New(core.Require("Navex.Core.Query.Ground.GroundSpatialQuery"));
 var flightQuery = New(core.Require("Navex.Core.Query.Flight.FlightSpatialQuery"));
 var hybridPlanner = New(core.Require("Navex.Core.Query.Hybrid.HybridPlanner"),planner,flightPlanner,groundQuery,flightQuery);
-using var service = (IDisposable)(unified
-    ? New(Runtime("NavigationService"),data,hybridPlanner,groundQuery,flightQuery,null,null,null,null)
-    : New(Runtime("NavigationService"),data,planner,flightPlanner,hybridPlanner,groundQuery,flightQuery,null,null,null,null));
+// Navex logs a query canceled while its worker runs, so the service needs a logger.
+object quietLog;
+using (context.EnterContextualReflection())
+    quietLog = DispatchProxy.Create(dalamud.Require("Dalamud.Plugin.Services.IPluginLog"),typeof(Proxy));
+((Proxy)quietLog).Handler = (_,_) => null;
+using var service = (IDisposable)Wire(Runtime("NavigationService"),data,planner,flightPlanner,hybridPlanner,groundQuery,flightQuery,quietLog);
 var start = new Vector3(2,1,2);
 var end = new Vector3(7,1,7);
 var player = new Player { ReferencePosition = start };
@@ -236,6 +261,7 @@ Check(backend.Execute(accepted, steps, false, 0.25f, backend.Epoch()) != 0 &&
     "native execution stops at the last step without entering the crystal");
 Stop();
 
+var hoverPoint = end + Vector3.UnitY * 2.6f;
 var edited = Finish(session.Plan(start,end,false,default)).Skip(1).ToList();
 edited.Insert(0,new(2,1,6));
 session.Tolerance = 0.4f;
@@ -245,12 +271,44 @@ object[] ActiveSteps() => ((System.Collections.IEnumerable)exec.Path!.GetType().
 object FirstStep() => ActiveSteps()[0];
 string[] Actions() => ActiveSteps().Select(s => s.GetType().Property("Action").GetValue(s)!.ToString()!).ToArray();
 object Prop(string name) => FirstStep().GetType().Property(name).GetValue(FirstStep())!;
-Check((float)Prop("Tolerance") == 0.4f && Prop("Action").ToString() == "Walk", "external tolerance");
+// Navex 1.0.6 and earlier read the radius from the step. The bridge applies it for later versions.
+float? Radius(object step) => step.GetType().GetProperty("Tolerance")?.GetValue(step) as float?;
+bool stepRadius = codec.HasStepTolerance;
+Check(Radius(FirstStep()) == (stepRadius ? 0.4f : null) && Prop("Action").ToString() == "Walk", "external tolerance");
 session.Tolerance = 2f;
-Check((float)Prop("Tolerance") == 2f, "live tolerance change for AutoDuty final waypoint");
+Check(Radius(FirstStep()) == (stepRadius ? 2f : null), "live tolerance change for AutoDuty final waypoint");
 session.Tolerance = 0.4f;
+// True once the bridge itself ends the current route with the player at the given point.
+bool Arrives(Vector3 at)
+{
+    var (id, before) = (exec.CurrentPlanID, player.ReferencePosition);
+    player.ReferencePosition = at;
+    session.Tick();
+    player.ReferencePosition = before;
+    if (session.Running) return false;
+    // Navex ends the plan as canceled when it stops. The recorded arrival must win.
+    var finish = store.GetType().GetMethod("CompleteExecution")!;
+    finish.Invoke(store,[id,Enum.Parse(finish.GetParameters()[1].ParameterType,"Canceled")]);
+    return backend.PlanState(id) == "Arrived" ? true : throw new Exception("arrival recorded as " + backend.PlanState(id));
+}
+Check(!Arrives(edited[0]) && !Arrives(end), "earlier waypoints are left to Navex");
+(exec.Waypoints, exec.StepIndex) = ([end], edited.Count - 1);
+Check(!Arrives(end + new Vector3(0.45f,0,0)) && !Arrives(end + new Vector3(0,2,0)),
+    "outside the tolerance or on another floor is no arrival");
+session.MovementAllowed = false;
+Check(!Arrives(end), "no arrival while paused");
+session.MovementAllowed = true;
+exec.IsFlying = true;
+Check(!Arrives(end), "no ground arrival while airborne");
+exec.IsFlying = false;
+Check(Arrives(end + new Vector3(0.35f,0.3f,0)) != stepRadius, "follow tolerance ends the route exactly when Navex cannot");
+session.Move([hoverPoint],true);
+Check(!Arrives(hoverPoint + new Vector3(0,0.45f,0)) && Arrives(hoverPoint + new Vector3(0,0.35f,0)) != stepRadius,
+    "flight tolerance is measured in three dimensions");
 session.Move([end],true);
 Check(Actions().SequenceEqual(["Fly","Land"]), "direct flight to ground includes landing");
+(exec.Waypoints, exec.StepIndex) = ([end], 1);
+Check(!Arrives(end), "landing is never cut short by the follow tolerance");
 exec.IsDiving = true;
 session.Move([end],true);
 Check(Actions().SequenceEqual(["DiveMove"]),"direct dive");
@@ -265,7 +323,7 @@ session.Move([..arriving.Skip(1)],true);
 var landing = ActiveSteps()[^1];
 Check(log.Last().Contains("native") && Actions().SequenceEqual(["Fly","Land"]) &&
       session.Remaining[^1] == end && session.Remaining[^2].Y > end.Y &&
-      (float)landing.GetType().Property("Tolerance").GetValue(landing)! == 0,
+      Radius(landing) is null or 0,
     "Questionable flight preserves native approach and must touch down despite follow tolerance");
 // Exercise Navex's real completion and steering rules without reading game memory.
 // InFlight=true short-circuits the executor's native GameControlService probe.
@@ -275,7 +333,7 @@ using (context.EnterContextualReflection())
     ((Proxy)condition).Handler = (method,values) => method.Name == "get_Item" && values[0]?.ToString() == "InFlight";
     var executorType = Runtime("NavigationMoveExecutor");
     var gameControl = unified ? New(controlType,condition) : null;
-    var executor = New(executorType,null,data,service,store,null,gameControl,null,condition,null);
+    var executor = Wire(executorType,data,service,store,gameControl,condition);
     var real = new NavexRuntime(data,service,store,executor,player,gameControl ?? control,Begin,Stop,Resolve);
     Check(real.CurrentId == 0 && real.MovementAllowed, "bind actual executor including path and index getters");
     if (unified)
@@ -366,7 +424,8 @@ if (unified)
 {
     Check(session.Simple(end,true,3,UnexpectedMove), "1.0 simple flight with radius uses the flight planner");
     FinishSimple();
-    Check(session.Running && Actions().SequenceEqual(["Fly"]) && (float)Prop("Tolerance") == 3f,
+    Check(session.Running && Actions().SequenceEqual(["Fly"]) &&
+        (stepRadius ? Radius(FirstStep()) == 3f : Math.Abs(Vector3.Distance(session.Remaining[^1],end) - 3) < 0.05f),
         "1.0 simple flight with radius skips landing and preserves final radius");
 }
 session.Simple(end,true,0,UnexpectedMove);
@@ -474,7 +533,7 @@ Set("bmax",New(pars.GetType().GetField("bmax")!.FieldType,14f,15f,10f));
 var islandMesh = New(Detour("DtNavMesh"));
 var islands = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
 islandMesh.GetType().Method("Init",islands.GetType(),typeof(int),typeof(int)).Invoke(islandMesh,[islands,4,0]);
-var islandGround = New(terrain.GetType(),null,islandMesh,0,0,null);
+var islandGround = Named(terrain.GetType(),("mesh",islandMesh));
 Publish([New(snapshot.GetType(),"island",islandGround,null,links)]);
 var npc = new Vector3(12.25f,1,2.5f);
 var closer = Finish(session.Plan(start,npc,false,default));
@@ -598,9 +657,12 @@ var near = Finish(session.Plan(start,end,false,default,10));
 Check(near[^1] == start, "ground planning with range");
 session.Tolerance = 0.35f;
 session.Move([..near.Skip(1)], false);
-Check((float)Prop("Tolerance") == 10 && log.Last().Contains("native"), "native path preserves requested radius");
+bool RadiusKept() => stepRadius ? Radius(FirstStep()) == 10 :
+    (float)exec.Path!.GetType().Property("DestinationTolerance").GetValue(exec.Path)! == 10;
+Check(RadiusKept() && log.Last().Contains("native"), "native path preserves requested radius");
 session.Tolerance = 0.5f;
-Check((float)Prop("Tolerance") == 10, "live tolerance does not overwrite requested radius");
+Check(RadiusKept(), "live tolerance does not overwrite requested radius");
+Check(!Arrives(session.Remaining[^1]), "a requested radius is not widened by the follow tolerance");
 session.Stop();
 var avoided = Finish(session.Plan(start,end,false,default,0,new AvoidZone(new(4,1,4),1)));
 Check(avoided.Count >= 3 && avoided[^1] == end && new AvoidZone(new(4,1,4),1).Clear(start,[..avoided],false),
@@ -651,11 +713,10 @@ Check(staleId == 0, "reject external route on epoch mismatch");
 if (unified)
 {
     var diveType = core.Require("Navex.Core.Data.Ground.DiveLayerData");
-    // Newer Navex also stores the water ceiling.
-    var diveLayer = diveType.GetConstructors().Any(c => c.GetParameters().Length == 8)
-        ? New(diveType,0f,0f,12f,1,1,new[]{6f},new[]{5f},new[]{5f})
-        : New(diveType,0f,0f,12f,1,1,new[]{6f},new[]{5f});
-    var water = New(terrain.GetType(),null,mesh,0,0,diveLayer);
+    // Only newer Navex stores the water ceiling.
+    var diveLayer = Named(diveType,("originX",0f),("originZ",0f),("cellSize",12f),("countX",1),("countZ",1),
+        ("entryHeights",new[]{6f}),("exitHeights",new[]{5f}),("ceilingHeights",new[]{5f}));
+    var water = Named(terrain.GetType(),("mesh",mesh),("diveLayer",diveLayer));
     Publish([New(snapshot.GetType(),"water",water,airspace,links)]);
     exec.IsDiving = true;
     player.ReferencePosition = start;
@@ -706,6 +767,17 @@ if (data.GetType().GetProperty("CurrentLinkCatalog") is { } catalogProperty)
 }
 Console.WriteLine($"{passed} passed");
 
+sealed record ExtendedStep(string Action, Vector3 Start, int LinkID = 3, string? Note = null);
+static class Fixture
+{
+    public static object Build(Type type, Func<ParameterInfo, object?> value)
+    {
+        var constructor = type.GetConstructors().MaxBy(c => c.GetParameters().Length)!;
+        return constructor.Invoke([.. constructor.GetParameters().Select(p => value(p) ?? (p.HasDefaultValue ? p.DefaultValue : null))]);
+    }
+    public static object Wire(Type type, params object?[] services) =>
+        Build(type, p => services.FirstOrDefault(p.ParameterType.IsInstanceOfType));
+}
 sealed class ConfigStore
 {
     public Config Current { get; } = new();

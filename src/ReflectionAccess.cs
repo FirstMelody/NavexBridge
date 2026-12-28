@@ -29,5 +29,15 @@ internal static class ReflectionAccess
     public static Func<T> Getter<T>(this object target, string name) =>
         target.GetType().Property(name).GetMethod!.CreateDelegate<Func<T>>(target);
 
-    public static Type Require(this Assembly assembly, string name) => assembly.GetType(name, true)!;
+    // Navex also moves types between namespaces. A type name that is still unique identifies it.
+    public static Type Require(this Assembly assembly, string name)
+    {
+        if (assembly.GetType(name) is { } exact) return exact;
+        Type?[] types;
+        try { types = assembly.GetTypes(); }
+        catch (ReflectionTypeLoadException ex) { types = ex.Types; }
+        var simple = name[(name.LastIndexOf('.') + 1)..];
+        return types.Where(t => t is { IsNested: false } && t.Name == simple).ToArray() is [{ } moved]
+            ? moved : throw new TypeLoadException($"{name} not found in {assembly.GetName().Name}");
+    }
 }
