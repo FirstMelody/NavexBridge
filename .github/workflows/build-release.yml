@@ -20,7 +20,10 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: 10.0.x
-      - name: Download and verify Dalamud CN and Navex
+      - name: Fetch current Dalamud CN build references
+        shell: pwsh
+        run: ./scripts/fetch-dalamud.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'dalamud-cn')
+      - name: Download and verify Navex
         shell: pwsh
         run: |
           function Get-ReferenceArchive($url, $file, $sha256) {
@@ -30,7 +33,6 @@ jobs:
             }
           }
           Set-Location $env:RUNNER_TEMP
-          Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-24-01/latest.7z' 'dalamud.7z' 'DA8D3778F34EDF7100C1785F049BB2873C19B7526229B843CB2E72565E7BAA68'
           $versions = @{
             '1.0.6.0' = '17A3466DD8DA73FBD3026424DC65070E6737E21E307702FD666FFA5254B6D72B'
             '1.0.5.0' = '25C93A323D82BE10A04F17309DEB11873086762A94DE02F012F29B21BD76D5CA'
@@ -46,16 +48,13 @@ jobs:
             Get-ReferenceArchive "https://github.com/AtmoOmen/Navex/releases/download/$v/latest.zip" "navex-$v.zip" $versions[$v]
             Expand-Archive "navex-$v.zip" "navex-$v"
           }
-          New-Item -ItemType Directory -Path dalamud
-          tar.exe -xf dalamud.7z -C dalamud
-          if ($LASTEXITCODE) { throw 'Dalamud extraction failed' }
       - name: Build, test and package
         shell: pwsh
         run: |
-          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.6.0" -DalamudDir "$env:RUNNER_TEMP/dalamud"
+          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.6.0" -DalamudDir $env:DALAMUD_LIB_PATH
           foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-*' | Where-Object Name -ne 'navex-1.0.6.0') {
             Write-Host "Testing $($legacy.Name)"
-            dotnet tests/bin/Release/net10.0-windows/NavexBridge.Tests.dll $legacy.FullName "$env:RUNNER_TEMP/dalamud"
+            dotnet tests/bin/Release/net10.0-windows/NavexBridge.Tests.dll $legacy.FullName $env:DALAMUD_LIB_PATH
             if ($LASTEXITCODE) { throw "Integration tests failed for $($legacy.Name)" }
           }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
