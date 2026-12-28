@@ -30,7 +30,7 @@ jobs:
             }
           }
           Set-Location $env:RUNNER_TEMP
-          Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-17-03/latest.7z' 'dalamud.7z' 'B33C3AC1F64B77B21256242F9891F264C95A3056D3B6577E8357D695A70DC47D'
+          Get-ReferenceArchive 'https://dalamud-dis.atmoomen.top/26-12-24-01/latest.7z' 'dalamud.7z' 'DA8D3778F34EDF7100C1785F049BB2873C19B7526229B843CB2E72565E7BAA68'
           $versions = @{
             '1.0.6.0' = '17A3466DD8DA73FBD3026424DC65070E6737E21E307702FD666FFA5254B6D72B'
             '1.0.5.0' = '25C93A323D82BE10A04F17309DEB11873086762A94DE02F012F29B21BD76D5CA'
