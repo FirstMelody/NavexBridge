@@ -137,6 +137,12 @@ internal sealed class NavexRuntime
     }
     public string? PlanState(ulong id) => planState(id);
     public bool Diving => diving();
+    public bool Flying => flying();
+    public bool FlightAllowed => planner.FlightAllowed;
+    public bool IsLandable(Vector3 point) => LandingBelow(point) != null;
+    public bool AcceptsSteps(Route route, bool jumps, bool walkOnly, float maxDrop) =>
+        paths.AcceptsSteps(route.Path, jumps, walkOnly, maxDrop);
+    public void Release(ulong id) => paths.Release(id);
 
     private Vector3? LandingBelow(Vector3 start)
     {

@@ -6,6 +6,11 @@ using NavexBridge;
 if (args.Length < 2) throw new ArgumentException("Expected paths to unpacked Navex and Dalamud directories");
 var navDir = Path.GetFullPath(args[0]);
 var dalamudDir = Path.GetFullPath(args[1]);
+AssemblyLoadContext.Default.Resolving += (alc, name) =>
+{
+    var path = Path.Combine(dalamudDir, name.Name + ".dll");
+    return File.Exists(path) ? alc.LoadFromAssemblyPath(path) : null;
+};
 var context = new AssemblyLoadContext("NavexBridge.Integration", isCollectible: true);
 context.Resolving += (alc, name) =>
 {
@@ -168,6 +173,8 @@ var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop
 Check(backend.Mode(end,false) == 1 && backend.Mode(end,true) == 2, "Move.To ground and flight modes");
 using (context.EnterContextualReflection())
     IpcChecks.Run(Check,nav,dalamud,data,service,store,backend,exec);
+MtrChecks.Run(Check, data, service, store, exec, player, control, Begin, Stop, Resolve);
+if (args.Length > 2) MtrChecks.CheckGameFiles(Check, args[2]);
 Check(backend.Floor(new(5,5.9f,5),true,0.2f)?.Y == 1, "floor below, ignoring closer overhead surface");
 Check(backend.Floor(new(5,6,5),true,0.2f)?.Y == 6, "exact floor");
 Check(backend.Floor(new(5,1024,5),true,0.2f)?.Y == 11, "highest floor");
@@ -345,14 +352,23 @@ using (context.EnterContextualReflection())
     var justAbove = end + Vector3.UnitY * 0.1f;
     object InvokeExecutor(string name, params object[] values) =>
         executorType.GetMethod(name,BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(executor,values)!;
-    // Newer Navex moved the arrival rules out of the executor.
-    if (nav.GetType("Navex.Runtime.Execution.StepArrivalEvaluator") is { } evaluator)
+    // 1.0.8 split landing from continuous steering. DriveLand projects onto live
+    // game collision, so verify the handoff without calling the native game.
+    if (nav.GetType("Navex.Runtime.Execution.ContinuousPathFollower") is { } follower)
+    {
+        var action = landing.GetType().Property("Action").GetValue(landing)!;
+        var driver = nav.Require("Navex.Runtime.Execution.FlightStepDriver");
+        Check(!(bool)follower.GetMethod("IsContinuousAction")!.Invoke(null, [action])! &&
+              driver.Method("DriveLand", landing.GetType(), typeof(Vector3)).ReturnType.Name == "StepDriveResult",
+            "landing uses the dedicated flight driver, outside waypoint tolerance");
+    }
+    else if (nav.GetType("Navex.Runtime.Execution.StepArrivalEvaluator") is { } evaluator)
         Check(!(bool)evaluator.GetMethod("IsStepReached")!.Invoke(null,[gameControl,landing,null,justAbove,justAbove,true])!,
             "Navex does not finish landing while airborne");
     else
-    Check(!(bool)InvokeExecutor("IsStepReached",landing,justAbove,justAbove,true) &&
-          ((Vector3)InvokeExecutor("ResolveDriveTarget",landing,justAbove)).Y < end.Y,
-        "Navex keeps descending while airborne inside the normal arrival tolerance");
+        Check(!(bool)InvokeExecutor("IsStepReached",landing,justAbove,justAbove,true) &&
+              ((Vector3)InvokeExecutor("ResolveDriveTarget",landing,justAbove)).Y < end.Y,
+            "Navex keeps descending while airborne inside the normal arrival tolerance");
 }
 var hover = end + Vector3.UnitY * 2.6f;
 var blockedApproach = new AvoidZone(Vector3.Lerp(airborne,arriving[^2],0.5f),1.5f);

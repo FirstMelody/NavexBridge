@@ -104,7 +104,8 @@ internal static class IpcChecks
             var ipc = Fixture.Wire(ipcType,navPi,data,loader,service,store);
             ipcType.Method("Start").Invoke(ipc,null);
             void Input<T>(string suffix) => check(gates["Navex." + suffix] is T, "Navex." + suffix);
-            foreach (var name in new[]{"Nav.IsReady","Nav.IsGroundReady","Nav.IsFlightSupported","Nav.Reload","Nav.Rebuild"})
+            foreach (var name in new[]{"Nav.IsReady","Nav.IsGroundReady","Nav.IsFlightSupported","Nav.IsFlightReady",
+                "Nav.IsBuilding","Nav.Reload","Nav.Rebuild"})
                 Input<Func<bool>>(name);
             Input<Func<float>>("Nav.GroundProgress");
             Input<Func<float>>("Nav.FlightProgress");

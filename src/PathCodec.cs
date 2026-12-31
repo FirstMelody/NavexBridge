@@ -63,6 +63,22 @@ internal sealed class PathCodec
     private static float Range(object path) => (float)path.GetType().Property("DestinationTolerance").GetValue(path)!;
 
     public void Finish(ulong id) => finish.Invoke(store, [id, arrived]);
+    public void Release(ulong id) => release(id);
+
+    public bool AcceptsSteps(object path, bool jumps, bool walkOnly, float maxDrop)
+    {
+        if (jumps && !walkOnly) return true;
+        foreach (var item in (IEnumerable)steps.GetValue(path)!)
+        {
+            var kind = action.GetValue(item)?.ToString();
+            if (!jumps && kind is "Jump" or "GimmickJump") return false;
+            if (!walkOnly || kind == "Walk") continue;
+            if (kind != "Drop" || maxDrop <= 0) return false;
+            var start = (Vector3)stepType.Property("Start").GetValue(item)!;
+            if (start.Y - ((Vector3)end.GetValue(item)!).Y > maxDrop) return false;
+        }
+        return true;
+    }
 
     public Vector3[] Export(object path)
     {

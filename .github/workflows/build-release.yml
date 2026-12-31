@@ -34,10 +34,15 @@ jobs:
           }
           Set-Location $env:RUNNER_TEMP
           $versions = @{
+            '1.0.9.0' = '328A8154444CE812E1B56557459C71A08457354A9209E0048868E2EF4C991982'
+            '1.0.8.0' = 'FFADFAE15A51B9CA86D4AB0A8F8325D1E1DA9343360CE19328092174FD715CE7'
+            '1.0.7.0' = '2D27072397FD7459A49436050CD8C4168C314FE676F4A3BB0F8A84F85AD746BE'
             '1.0.6.0' = '17A3466DD8DA73FBD3026424DC65070E6737E21E307702FD666FFA5254B6D72B'
             '1.0.5.0' = '25C93A323D82BE10A04F17309DEB11873086762A94DE02F012F29B21BD76D5CA'
             '1.0.4.0' = '962B706F84EA3307559FD648EC039C2B592AEC915D957DCB084C1200846E6A0C'
             '1.0.3.0' = '67DB5DFB16CAF7EAF42884110C3B7DB13AE0A6E4E32954E55692AE64D72DD93F'
+            '1.0.2.0' = '7ED4F9DBD9BF5FF4D137758D65E5E10F716CAB5078CF4E1AAB5DD327D1504A77'
+            '1.0.1.0' = 'B2897B1E89BCA59BE90FEE4F2FFA7A33BC5EE19ECA8D033D2F561AC8111E05A6'
             '1.0.0.0' = '91EAA82A7A13753971BA1D8E9746CDECE4151883F6FB8EDF1A4F2AA3151F4A28'
             '0.9.5.0' = '5B053BD67E4D901D4023AFC3462448773110BF883F597FD64BF53DB5D3931FA2'
             '0.9.4.0' = 'B02A192DDD73D0FDC8FC56C0E98DC732C396BF42A75749E227AAC1F8363F4876'
@@ -51,8 +56,8 @@ jobs:
       - name: Build, test and package
         shell: pwsh
         run: |
-          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.6.0" -DalamudDir $env:DALAMUD_LIB_PATH
-          foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-*' | Where-Object Name -ne 'navex-1.0.6.0') {
+          ./build.ps1 -NavexDir "$env:RUNNER_TEMP/navex-1.0.9.0" -DalamudDir $env:DALAMUD_LIB_PATH
+          foreach ($legacy in Get-ChildItem $env:RUNNER_TEMP -Directory -Filter 'navex-*' | Where-Object Name -ne 'navex-1.0.9.0') {
             Write-Host "Testing $($legacy.Name)"
             dotnet tests/bin/Release/net10.0-windows/NavexBridge.Tests.dll $legacy.FullName $env:DALAMUD_LIB_PATH
             if ($LASTEXITCODE) { throw "Integration tests failed for $($legacy.Name)" }
@@ -74,28 +79,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: NavexBridge
+          path: artifacts
       - name: Publish new versions only
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          version=$(jq -er '.[0].AssemblyVersion' pluginmaster.json)
-          [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
-          tag="v$version"
-          zip="NavexBridge-$version.zip"
-          test -s "$zip"
-          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
-            echo "A newer commit is on main. Skipping release."
-            exit 0
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag already exists."
-            exit 0
-          fi
-          gh release create "$tag" "$zip" pluginmaster.json --target "$GITHUB_SHA" \
-            --title "NavexBridge $version" --generate-notes \
-            --notes "需要 Navex。请先卸载原版 vnavmesh，再安装 NavexBridge。安装说明见 https://github.com/FirstMelody/NavexBridge#安装"
+        run: ./scripts/publish.ps1 -Publish

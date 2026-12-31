@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/NavexBridge.csproj" />
+    <Project Path="mtr/NavexBridge.Mtr.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/NavexBridge.Tests.csproj" />

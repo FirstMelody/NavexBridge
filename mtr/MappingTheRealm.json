@@ -1,0 +1,14 @@
+{
+  "Name": "MappingTheRealm",
+  "InternalName": "MappingTheRealm",
+  "Author": "FirstMelody",
+  "RepoUrl": "https://github.com/FirstMelody/NavexBridge",
+  "IconUrl": "https://raw.githubusercontent.com/FirstMelody/NavexBridge/main/assets/icon.png",
+  "Tags": ["NavexBridge", "MTR", "Navex", "MappingTheRealm"],
+  "Punchline": "NavexBridge（MTR）· 用 Navex 为新版 Questionable 提供导航",
+  "Description": "NavexBridge（MTR）兼容桥，独立于原版 MappingTheRealm。需要 Navex，大水晶传送和跨区都市传送网需要 Lifestream。支持部分 MTR IPC 和旅行方式。请先卸载原版 MappingTheRealm。可与 NavexBridge 的 vnavmesh 版共存。输入 /navexmtr 查看状态。",
+  "AssemblyVersion": "2.0.0.0",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "CanUnloadAsync": false
+}

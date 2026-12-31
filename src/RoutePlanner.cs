@@ -16,6 +16,7 @@ internal sealed class RoutePlanner
     private readonly IUnifiedQueries? unified;
     private readonly Func<object?>? activeLinks;
     public bool Unified => unified != null;
+    public bool FlightAllowed => allowFlight();
 
     public RoutePlanner(object data, object service, object control, Func<Type, object?> resolve)
     {

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MappingTheRealm</AssemblyName>
+    <RootNamespace>NavexBridge.Mtr</RootNamespace>
+    <Version>2.0.0.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compile the same Navex adapter into both plugins. Neither plugin loads the other. -->
+    <Compile Include="../src/*.cs" Exclude="../src/Plugin.cs;../src/CameraAlignment.cs;../src/NavigationSession.cs" Link="Navex/%(Filename)%(Extension)" />
+    <Reference Include="Dalamud" HintPath="$(DalamudDir)\Dalamud.dll" Private="false" />
+    <Reference Include="FFXIVClientStructs" HintPath="$(DalamudDir)\FFXIVClientStructs.dll" Private="false" />
+    <Reference Include="InteropGenerator.Runtime" HintPath="$(DalamudDir)\InteropGenerator.Runtime.dll" Private="false" />
+    <Reference Include="Lumina" HintPath="$(DalamudDir)\Lumina.dll" Private="false" />
+    <Reference Include="Lumina.Excel" HintPath="$(DalamudDir)\Lumina.Excel.dll" Private="false" />
+    <None Update="MappingTheRealm.json" CopyToOutputDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="NavexBridge.Tests" />
+  </ItemGroup>
+</Project>
