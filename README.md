@@ -25,6 +25,12 @@
 
 一个角色同时只能执行一条 Navex 路线。两个桥可同时加载，运行自动任务时请避免多个插件同时控制移动。若还订阅了原版插件源，注意确认安装和更新时的来源。
 
+## Navex 版本与绑定状态
+
+Navex [1.0.9.0 正式版](https://github.com/AtmoOmen/Navex/releases/tag/1.0.9.0) 和[寻路重构后的开发构建](https://github.com/AtmoOmen/Navex/commit/9493ef2a56ea4a7ca5752251888c205affad28bf) 都可能显示为 `1.0.9.0`。重构后旧桥会报 `GroundNavData.Mesh` 不存在。vnavmesh 桥从 `0.2.11.0` 起、MTR 桥从 `2.0.1.0` 起按实际接口选择后端。
+
+输入 `/navexbridge` 或 `/navexmtr`，绑定成功后会看到 `Mesh`（旧版 Detour 网格）或 `Surface`（新版地面网格）。地图加载完成后，分别检查 `Ready=True` 或 `Ground=True`。新版没有旧的 `Unreachable` 标记，查询可达地面时会排除未加入连通图的格子。要确认角色能否到达某处，仍需实际算路。可步行的地面也可能禁止降落。
+
 ## MappingTheRealm 兼容性
 
 MTR 桥保留 `MappingTheRealm` 的大小写，提供 49 个 IPC，覆盖 Questionable v16.1.0.11 声明的 29 个调用。支持同图导航、跟随、交互目标、部分跨图路线和按调用方取消。`/navexmtr stop` 取消 MTR 桥的活动路线及排队请求。
@@ -53,5 +59,7 @@ Navex 只能为当前场景提供网格。跨图取决于已解锁的水晶、Li
 在 Windows x64 安装 .NET 10 SDK，解压 [Navex 1.0.9.0](https://github.com/AtmoOmen/Navex/releases/tag/1.0.9.0)，运行 `./build.ps1 -NavexDir <Navex目录> -DalamudDir <Dalamud目录>`。可追加 `-SqPackDir <游戏的game/sqpack目录>` 验证本地地图索引。
 
 [GitHub Actions](https://github.com/FirstMelody/NavexBridge/actions/workflows/build-release.yml) 在 PR 和 main 上离线测试 Navex 0.9.2.0 至 0.9.5.0 以及 1.0.0.0 至 1.0.9.0。测试不启动游戏。
+
+测试开发构建时，把 `-NavexDir` 指向单独解压的开发包目录。测试会用该包的原生地形类型运行两个桥的 IPC 和寻路回归，并在 `Surface` 后端调用 Navex 建图，验证多层地面、禁降平台、细网格和跨区块连接。
 
 构建在 `artifacts` 生成两个独立 ZIP 和一份 `pluginmaster.json`。维护时分别修改对应项目和清单的版本号。main 只发布版本升高的包，旧桥标签为 `v{版本}`，MTR 桥为 `mtr-v{版本}`。每次发布都保留另一项的已发布版本、下载地址和更新时间。

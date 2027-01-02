@@ -3,8 +3,20 @@ using System.Reflection;
 
 namespace NavexBridge;
 
+internal interface IGroundQuery
+{
+    Vector3? Find(object mesh, Vector3 p, bool allowUnreachable, float range);
+    Vector3? NearestPoint(object mesh, Vector3 p, float xz, float height, bool allow);
+    bool Contains(object mesh, Vector3 p, float height, bool allow);
+    Vector3? LandingBelow(object mesh, Vector3 start);
+    // Legacy Navex already excludes inaccessible polygons in IsPointOnGroundMesh.
+    bool CanLandAt(object mesh, Vector3 point) => true;
+    Vector3? Approach(object mesh, Vector3 from, Vector3 goal);
+    (Vector3, Vector3) Bitmap(object mesh, List<Vector3> starts, string file, float size, Vector3? min, Vector3? max);
+}
+
 // Only cache binding metadata. A mesh can be released on zone change.
-internal sealed class FloorQuery
+internal sealed class FloorQuery : IGroundQuery
 {
     private readonly ConstructorInfo queryCtor, vectorCtor;
     private readonly FieldInfo x, y, z;
@@ -77,6 +89,18 @@ internal sealed class FloorQuery
     }
 
     private Vector3 Read(object v) => new((float)x.GetValue(v)!, (float)y.GetValue(v)!, (float)z.GetValue(v)!);
+
+    public Vector3? NearestPoint(object mesh, Vector3 p, float xz, float height, bool allow) =>
+        Nearest(mesh, p, xz, height, allow).Point;
+
+    public bool Contains(object mesh, Vector3 p, float height, bool allow) =>
+        Nearest(mesh, p, 0, height, allow).Over;
+
+    public Vector3? LandingBelow(object mesh, Vector3 start) =>
+        Find(mesh, start, true, 0) is { } p && Vector3.DistanceSquared(p, start with { Y = p.Y }) < 0.01f ? p : null;
+
+    public (Vector3, Vector3) Bitmap(object mesh, List<Vector3> starts, string file, float size, Vector3? min, Vector3? max) =>
+        BitmapExport.Build(mesh, this, starts, file, size, min, max);
 
     public (long Ref, Vector3? Point, bool Over) Nearest(object mesh, Vector3 p, float xz, float height, bool allow)
     {

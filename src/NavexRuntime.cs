@@ -15,7 +15,7 @@ internal sealed class NavexRuntime
     private readonly Func<Vector3, bool> underwater;
     private readonly Func<Vector3, float, bool> onGround;
     private readonly object groundMode, flightMode, hybridMode;
-    private readonly FloorQuery floor;
+    private readonly IGroundQuery floor;
     private readonly PathCodec paths;
     private readonly Func<ulong, bool> execute;
     private readonly Func<ulong> currentId;
@@ -29,6 +29,7 @@ internal sealed class NavexRuntime
     private bool nativePath;
     public Func<long> Epoch { get; }
     public Func<bool> IsCurrent { get; private init; } = () => true;
+    public string GroundBackend => mesh.Name;
 
     public NavexControls Controls { get; init; } = null!;
     private readonly Func<bool> allowed;
@@ -65,8 +66,16 @@ internal sealed class NavexRuntime
         Epoch = data.Getter<long>("SessionEpoch");
         current = data.Getter<object?>("Current");
         ground = data.GetType().Property("Current").PropertyType.Property("Ground");
-        mesh = ground.PropertyType.Property("Mesh");
-        floor = new(mesh.PropertyType, ground.PropertyType.Assembly);
+        if (ground.PropertyType.GetProperty("Surface") is { } surface)
+        {
+            mesh = surface;
+            floor = SurfaceQuery.Bind(surface.PropertyType);
+        }
+        else
+        {
+            mesh = ground.PropertyType.Property("Mesh");
+            floor = new FloorQuery(mesh.PropertyType, ground.PropertyType.Assembly);
+        }
         paths = new(store);
         position = world.Getter<Vector3>("ReferencePosition");
         // 1.0 moved the condition + movement-state checks into GameControlService.
@@ -108,15 +117,15 @@ internal sealed class NavexRuntime
         ? mesh.GetValue(terrain) : null;
 
     public Vector3? Nearest(Vector3 p, float xz, float height, bool allow) =>
-        Mesh is { } m ? floor.Nearest(m, p, xz, height, allow).Point : null;
+        Mesh is { } m ? floor.NearestPoint(m, p, xz, height, allow) : null;
 
     public bool Contains(Vector3 p, float height, bool allow) =>
-        Mesh is { } m && floor.Nearest(m, p, 0, height, allow).Over;
+        Mesh is { } m && floor.Contains(m, p, height, allow);
 
     public Vector3? Flag() => Controls.Flag() is { } p ? Floor(new(p.X, 1024, p.Y), true, 5) : null;
 
     public (Vector3, Vector3) Bitmap(List<Vector3> starts, string file, float size, Vector3? min = null, Vector3? max = null) =>
-        BitmapExport.Build(Mesh ?? throw new InvalidOperationException("Ground mesh not ready"), floor, starts, file, size, min, max);
+        floor.Bitmap(Mesh ?? throw new InvalidOperationException("Ground mesh not ready"), starts, file, size, min, max);
 
     // Match HybridPlanner's landing test. A flight may intentionally end in
     // mid-air (Questionable also offsets some destinations for its own LandTask).
@@ -147,9 +156,7 @@ internal sealed class NavexRuntime
     private Vector3? LandingBelow(Vector3 start)
     {
         // Don't snap up to a bridge overhead or descend through a higher, unwalkable surface.
-        var floorPoint = Floor(start, true, 0);
-        return floorPoint is { } p && Vector3.DistanceSquared(p, start with { Y = p.Y }) < 0.01f &&
-            onGround(p, 0.25f) ? p : null;
+        return Mesh is { } m && floor.LandingBelow(m, start) is { } p && onGround(p, 0.25f) ? p : null;
     }
 
     public async Task<Route> Plan(Vector3 from, Vector3 to, bool fly, float range, CancellationToken token, AvoidZone? avoid = null)
@@ -251,11 +258,14 @@ internal sealed class NavexRuntime
     }
 
     public Vector3 Position => position();
+    private bool LandAtEnd(Vector3 point) => NeedsExplicitPlan(point, true, 0) &&
+        Mesh is { } m && floor.CanLandAt(m, point);
+
     public ulong Execute(Route? original, List<Vector3> points, bool fly, float tolerance, long epoch)
     {
         var start = Position;
         var path = original == null
-            ? paths.Import(start, points, fly, fly && diving(), tolerance, fly && NeedsExplicitPlan(points[^1], fly, 0))
+            ? paths.Import(start, points, fly, fly && diving(), tolerance, fly && LandAtEnd(points[^1]))
             : paths.WithTolerance(original.Path, tolerance);
         // Hybrid can return a short ground route even when the caller requested flight.
         if (paths.IsGround(path) && flying() && !diving())

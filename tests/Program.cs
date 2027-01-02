@@ -23,7 +23,7 @@ context.Resolving += (alc, name) =>
 };
 var nav = context.LoadFromAssemblyPath(Path.Combine(navDir, "Navex.dll"));
 var core = context.LoadFromAssemblyName(new("Navex.Core"));
-var detour = context.LoadFromAssemblyName(new("DotRecast.Detour"));
+var surface = core.Require("Navex.Core.Data.GroundNavData").GetProperty("Surface") != null;
 var dalamud = context.LoadFromAssemblyName(new("Dalamud"));
 int passed = 0;
 void Check(bool ok, string description)
@@ -44,7 +44,6 @@ object Named(Type type, params (string Name, object? Value)[] values) => Fixture
     p => values.FirstOrDefault(v => v.Name.Equals(p.Name, StringComparison.OrdinalIgnoreCase)).Value);
 object Wire(Type type, params object?[] services) => Fixture.Wire(type, services);
 Type Runtime(string type) => nav.Require("Navex.Runtime." + type);
-Type Detour(string type) => detour.Require("DotRecast.Detour." + type);
 bool HasField(Type type, string name) => type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic) != null;
 
 Check(HasField(dalamud.Require("Dalamud.Plugin.ExposedPlugin"), "<plugin>P") &&
@@ -89,37 +88,13 @@ Check(core.Require("Navex.Old.Place.NavigationPath").FullName!.EndsWith(".Naviga
     Failure(() => core.Require("Navex.Core.Plan.Missing")).Contains("Missing not found"), "types are found after a namespace move");
 
 // Three stacked walkable surfaces, with the top one marked unreachable.
-var pars = New(Detour("DtNavMeshCreateParams"));
-void Set(string field, object value) => pars.GetType().GetField(field)!.SetValue(pars, value);
-var vertices = new List<int>();
-var polygons = new List<int>();
-foreach (var h in new[]{1, 6, 11})
-{
-    var i = vertices.Count / 3;
-    vertices.AddRange([0,h,0, 0,h,10, 10,h,10, 10,h,0]);
-    polygons.AddRange([i,i+1,i+2,i+3, 65535,65535,65535,65535]);
-}
-Set("verts", vertices.ToArray());
-Set("vertCount", 12);
-Set("polys", polygons.ToArray());
-Set("polyFlags", new[]{1,1,129});
-Set("polyAreas", new int[3]);
-Set("polyCount", 3);
-Set("nvp", 4);
-Set("cs",1f);
-Set("ch",1f);
-Set("walkableClimb",0.3f);
-Set("walkableHeight",2f);
-Set("walkableRadius",0.4f);
-Set("bmax",New(pars.GetType().GetField("bmax")!.FieldType,10f,15f,10f));
-Set("buildBvTree",true);
-var meshData = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
-var mesh = New(Detour("DtNavMesh"));
-var status = mesh.GetType().Method("Init",meshData.GetType(),typeof(int),typeof(int)).Invoke(mesh,[meshData,4,0])!;
-Check((bool)status.GetType().Method("Succeeded").Invoke(status,null)!, "real DotRecast mesh");
-
+var geometry = new GroundFixtures(core, surface ? null : context.LoadFromAssemblyName(new("DotRecast.Detour")));
+var mesh = geometry.Stacked();
+Check(mesh.GetType().Name == (surface ? "GroundSurfaceWorld" : "DtNavMesh"),
+    surface ? "real Navex ground surface" : "real DotRecast mesh");
+var geometryName = surface ? "surface" : "mesh";
 data = New(Runtime("NavDataStore"));
-var terrain = Named(core.Require("Navex.Core.Data.GroundNavData"),("mesh",mesh));
+var terrain = Named(core.Require("Navex.Core.Data.GroundNavData"),(geometryName,mesh));
 var links = core.Require("Navex.Core.Data.LogicalLinkSet").GetProperty("Empty")!.GetValue(null);
 // An open flight region with a real graph for avoidance queries.
 var volume = New(core.Require("Navex.Core.Data.Flight.FlightVolume"),Vector3.Zero,1f,1f,
@@ -133,10 +108,11 @@ var snapshot = New(core.Require("Navex.Core.Data.NavData"),"test",terrain,airspa
 Publish([snapshot]);
 using var store = (IDisposable)New(Runtime("NavigationPlanStore"),data);
 var planner = New(core.Require("Navex.Core.Query.Ground.GroundPlanner"));
-var flightPlanner = New(core.Require("Navex.Core.Query.Flight.FlightPlanner"));
-var groundQuery = New(core.Require("Navex.Core.Query.Ground.GroundSpatialQuery"));
-var flightQuery = New(core.Require("Navex.Core.Query.Flight.FlightSpatialQuery"));
-var hybridPlanner = New(core.Require("Navex.Core.Query.Hybrid.HybridPlanner"),planner,flightPlanner,groundQuery,flightQuery);
+object? Instance(string name) => core.Require("Navex.Core.Query." + name) is { IsAbstract: false } t ? New(t) : null;
+var flightPlanner = Instance("Flight.FlightPlanner");
+var groundQuery = Instance("Ground.GroundSpatialQuery");
+var flightQuery = Instance("Flight.FlightSpatialQuery");
+var hybridPlanner = Wire(core.Require("Navex.Core.Query.Hybrid.HybridPlanner"),planner,flightPlanner,groundQuery,flightQuery);
 // Navex logs a query canceled while its worker runs, so the service needs a logger.
 object quietLog;
 using (context.EnterContextualReflection())
@@ -163,13 +139,23 @@ void Stop()
     exec.IsRunning = false;
     exec.CurrentPlanID = 0;
 }
-object? Resolve(Type type) => new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType) ??
-    (type.Name is "GameControlService" or "GameWorldState" ? System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type) : null);
+HashSet<Type> registrations;
+using (context.EnterContextualReflection()) registrations = Fixture.Registrations(nav);
+Check(new[] { data.GetType(), service.GetType(), store.GetType(), Runtime("NavigationMoveExecutor"),
+    nav.Require("Navex.Game.GameWorldState"), controlType, configType, nav.Require("Navex.UI.Windows.MainWindow") }
+    .All(registrations.Contains), "all NavexRuntime services are registered by Navex");
+object? Resolve(Type type)
+{
+    if (!registrations.Contains(type)) return null;
+    return new[] { planner, flightPlanner, hybridPlanner }.SingleOrDefault(type.IsInstanceOfType) ??
+        (type.Name is "GameControlService" or "GameWorldState" ? System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type) : null);
+}
 var control = new GameControl(exec);
 var backend = new NavexRuntime(data,service,store,exec,player,control,Begin,Stop,Resolve)
 {
     Controls = new(new ConfigStore(), new MainWindow(), new FlagWorld())
 };
+Check(backend.GroundBackend == (surface ? "Surface" : "Mesh"), "binding reports the active ground backend");
 Check(backend.Mode(end,false) == 1 && backend.Mode(end,true) == 2, "Move.To ground and flight modes");
 using (context.EnterContextualReflection())
     IpcChecks.Run(Check,nav,dalamud,data,service,store,backend,exec);
@@ -520,36 +506,61 @@ BitmapExport.Save([[new(0,0,0),new(0,0,4),new(4,0,0)]],bmp,1);
 bytes = File.ReadAllBytes(bmp);
 Check(bytes[62] == 15 && bytes[74] == 127, "triangle raster order and edge inclusion");
 // Two adjacent quads. A seed on the left must also paint the connected right side.
-Set("verts", new[]{0,1,0, 0,1,5, 5,1,5, 5,1,0, 10,1,5, 10,1,0});
-Set("vertCount",6);
-Set("polys",new[]{0,1,2,3, 65535,65535,1,65535, 3,2,4,5, 0,65535,65535,65535});
-Set("polyCount",2);
-Set("polyFlags",new[]{1,1});
-Set("polyAreas",new int[2]);
-var connected = New(Detour("DtNavMesh"));
-var pairData = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
-connected.GetType().Method("Init",pairData.GetType(),typeof(int),typeof(int)).Invoke(connected,[pairData,4,0]);
-var query = new FloorQuery(connected.GetType(),core);
-var pair = BitmapExport.Build(connected,query,[start],bmp,1,null,null);
+var connected = geometry.Connected();
+IGroundQuery query = surface ? SurfaceQuery.Bind(connected.GetType()) : new FloorQuery(connected.GetType(),core);
+var pair = query.Bitmap(connected,[start],bmp,1,null,null);
 Check(pair.Item2.X == 10 && File.ReadAllBytes(bmp)[63] == 63, "bitmap traverses connected neighbors");
-var clipped = BitmapExport.Build(connected,query,[start],bmp,1,new(5,0,0),new(10,2,5));
+var clipped = query.Bitmap(connected,[start],bmp,1,new(5,0,0),new(10,2,5));
 Check(clipped.Item1.X == 5, "bounds do not interrupt flood fill");
 Check(query.Approach(mesh, start, high) == new Vector3(5,1,5),
     "surface projection stays on the connected floor");
 
+if (surface)
+{
+    Check(backend.Floor(new(10.4f, 4, 10.4f), false, 0.5f) == new Vector3(10, 1, 10) &&
+          backend.Floor(new(10.5f, 4, 10.5f), false, 0.5f) == new Vector3(10, 1, 10) &&
+          backend.Floor(new(10.6f, 4, 10.4f), false, 0.5f) == null, "square floor probe includes corners only within bounds");
+    Check(backend.Floor(new(5, 1024, 5), false, 2048) == high &&
+          backend.Floor(new(5, 1024, 5), true, 2048) == high with { Y = 11 },
+        "large surface query keeps highest eligible floor");
+    Check(backend.Nearest(start, -1, 1, true) == null && backend.Nearest(start, 1, float.NaN, false) == null &&
+          backend.Floor(start, true, float.PositiveInfinity) == null && !backend.Contains(new(float.NaN, 1, 2), 1, true),
+        "surface queries reject invalid extents and coordinates");
+    var built = geometry.BuildTerrain();
+    Publish([New(snapshot.GetType(), "built", built, null, links)]);
+    var world = built.GetType().Property("Surface").GetValue(built)!;
+    var tiles = (Array)world.GetType().Property("CompactTiles").GetValue(world)!;
+    var fineTile = tiles.Cast<object>().First(t => (int)t.GetType().Property("FineCellCount").GetValue(t)! > 0);
+    Check(tiles.Length > 1, "native terrain includes packed fine cells and multiple tiles");
+    var fineStart = ((Array)fineTile.GetType().Property("Nodes").GetValue(fineTile)!).Length;
+    var finePoint = (Vector3)fineTile.GetType().Method("GetNodeWorldPosition", typeof(int)).Invoke(fineTile, [fineStart])!;
+    Check(backend.Nearest(finePoint, 0, 0.1f, false) == finePoint &&
+          backend.Floor(finePoint + Vector3.UnitY, false, 0) == finePoint, "packed fine cell preserves its safe point");
+    Vector3 left = new(-4, 1, 12), right = new(4, 1, 12);
+    var ceiling = left with { Y = 7 };
+    var lower = backend.Floor(left with { Y = 5.9f }, false, 0);
+    var upper = backend.Floor(ceiling, false, 0);
+    Check(lower is { Y: > 0.95f and < 1.05f } && upper is { Y: > 5.95f and < 6.05f },
+        $"native builder stacked floors {lower}, {upper}");
+    Check(backend.IsLandable(left with { Y = 4 }) && !backend.IsLandable(ceiling) &&
+          backend.Contains(ceiling, 1.5f, false), "native unlandable surface is walkable but blocks descent");
+    session.Move([ceiling with { Y = 6 }], true);
+    Check(Actions().SequenceEqual(["Fly"]), "edited flight does not add Land to an unlandable platform");
+    session.Stop();
+    var crossing = Finish(session.Plan(left, right, false, default));
+    Check(crossing.Count > 1 && Vector3.Distance(crossing[^1], right) < 0.1f, "native path crosses a tile boundary");
+    var (lowBound, highBound) = backend.Bitmap([left], bmp, 1);
+    Check(lowBound.X < -4 && highBound.X > 4 && highBound.X < 20 && highBound.Y < 6,
+        $"bitmap follows tile connections without painting other platforms {lowBound}, {highBound}");
+    Check(backend.Bitmap([left], bmp, 1, new(2, 0, 0), new(13, 3, 20)).Item1.X >= 2,
+        "clip box on a neighboring tile retains the connection to the seed");
+    Publish([snapshot]);
+}
+
 // Two connected quads end at X=10. The NPC stands on a separate island at X=12.
 // Navex's partial plan stops at the portal between the connected quads (X=5).
-Set("verts", new[]{0,1,0, 0,1,5, 5,1,5, 5,1,0, 10,1,5, 10,1,0, 12,1,0, 12,1,5, 14,1,5, 14,1,0});
-Set("vertCount",10);
-Set("polys",new[]{0,1,2,3, 65535,65535,1,65535, 3,2,4,5, 0,65535,65535,65535, 6,7,8,9, 65535,65535,65535,65535});
-Set("polyCount",3);
-Set("polyFlags",new[]{1,1,1});
-Set("polyAreas",new int[3]);
-Set("bmax",New(pars.GetType().GetField("bmax")!.FieldType,14f,15f,10f));
-var islandMesh = New(Detour("DtNavMesh"));
-var islands = Detour("DtNavMeshBuilder").GetMethod("CreateNavMeshData")!.Invoke(null,[pars])!;
-islandMesh.GetType().Method("Init",islands.GetType(),typeof(int),typeof(int)).Invoke(islandMesh,[islands,4,0]);
-var islandGround = Named(terrain.GetType(),("mesh",islandMesh));
+var islandMesh = geometry.Islands();
+var islandGround = Named(terrain.GetType(),(geometryName,islandMesh));
 Publish([New(snapshot.GetType(),"island",islandGround,null,links)]);
 var npc = new Vector3(12.25f,1,2.5f);
 var closer = Finish(session.Plan(start,npc,false,default));
@@ -732,7 +743,7 @@ if (unified)
     // Only newer Navex stores the water ceiling.
     var diveLayer = Named(diveType,("originX",0f),("originZ",0f),("cellSize",12f),("countX",1),("countZ",1),
         ("entryHeights",new[]{6f}),("exitHeights",new[]{5f}),("ceilingHeights",new[]{5f}));
-    var water = Named(terrain.GetType(),("mesh",mesh),("diveLayer",diveLayer));
+    var water = Named(terrain.GetType(),(geometryName,mesh),("diveLayer",diveLayer));
     Publish([New(snapshot.GetType(),"water",water,airspace,links)]);
     exec.IsDiving = true;
     player.ReferencePosition = start;
@@ -786,6 +797,29 @@ Console.WriteLine($"{passed} passed");
 sealed record ExtendedStep(string Action, Vector3 Start, int LinkID = 3, string? Note = null);
 static class Fixture
 {
+    // Let Navex populate its own service collection without starting its game lifecycle.
+    // A test stub implementing a planner interface does not prove that interface is registered.
+    public static HashSet<Type> Registrations(Assembly nav)
+    {
+        var add = nav.Require("Navex.Hosting.ServiceCollectionExtensions").GetMethod("AddNavexServices")!;
+        var args = add.GetParameters();
+        var collection = args[0].ParameterType.Assembly.Require("Microsoft.Extensions.DependencyInjection.ServiceCollection");
+        var services = (System.Collections.IEnumerable)Activator.CreateInstance(collection)!;
+        var pi = DispatchProxy.Create(args[1].ParameterType, typeof(Proxy));
+        var file = new FileInfo(nav.Location);
+        var manifest = DispatchProxy.Create(args[1].ParameterType.Property("Manifest").PropertyType, typeof(Proxy));
+        ((Proxy)manifest).Handler = (m, _) => m.Name == "get_Name" ? "Navex" : null;
+        ((Proxy)pi).Handler = (m, _) => m.Name switch
+        {
+            "get_AssemblyLocation" => file,
+            "get_ConfigDirectory" => file.Directory,
+            "get_Manifest" => manifest,
+            _ => throw new NotSupportedException(m.Name)
+        };
+        add.Invoke(null, [services, pi]);
+        return services.Cast<object>().Select(s => (Type)s.GetType().Property("ServiceType").GetValue(s)!).ToHashSet();
+    }
+
     public static object Build(Type type, Func<ParameterInfo, object?> value)
     {
         var constructor = type.GetConstructors().MaxBy(c => c.GetParameters().Length)!;

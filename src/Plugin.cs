@@ -245,7 +245,7 @@ public sealed class Plugin : IDalamudPlugin
                 session = new(runtime, message => log.Debug(message));
                 target = plugin;
                 lastFailure = null;
-                status = $"Navex {plugin.Version} bound";
+                status = $"Navex {plugin.Version} bound ({runtime.GroundBackend})";
                 log.Information(status);
             }
             session?.Tick();

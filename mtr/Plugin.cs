@@ -63,7 +63,7 @@ public sealed class Plugin : IDalamudPlugin
                     router = new(nav, game, message => log.Debug(message));
                     ipc.Bind(router);
                     failure = null;
-                    log.Information($"NavexBridge (MTR) bound Navex {plugin.Version}");
+                    log.Information($"NavexBridge (MTR) bound Navex {plugin.Version} ({nav.GroundBackend})");
                 }
             }
             ipc.Update();
@@ -83,7 +83,7 @@ public sealed class Plugin : IDalamudPlugin
         if (args.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase)) ipc.StopAll();
         var catalog = game.Catalog.IsCompletedSuccessfully ? $"{game.Catalog.Result.Places.Count} IDs" : game.Catalog.Status.ToString();
         var status = router == null ? failure ?? "等待 Navex" :
-            $"Navex {target!.Version} | T{game.Territory} | Ground={game.Mesh.GroundReady} | {router.Status} | {router.Owner ?? "-"}";
+            $"Navex {target!.Version} ({backend!.GroundBackend}) | T{game.Territory} | Ground={game.Mesh.GroundReady} | {router.Status} | {router.Owner ?? "-"}";
         chat.Print($"[NavexBridge (MTR)] {status} | Lifestream={game.CanTeleport} | {catalog}");
     }
 

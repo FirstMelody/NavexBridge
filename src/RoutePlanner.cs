@@ -98,7 +98,7 @@ internal sealed class RoutePlanner
     private sealed class UnifiedQueries<TData, TPath> : IUnifiedQueries
     {
         private delegate object? Argument(TData data, object request, object? active, CancellationToken cancel);
-        private sealed record Planner(object Target, MethodInfo Plan, Type Request, Argument[] Arguments);
+        private sealed record Planner(object? Target, MethodInfo Plan, Type Request, Argument[] Arguments);
 
         private readonly Func<Func<TData, CancellationToken, TPath>, CancellationToken, Task<TPath>> run;
         private readonly Dictionary<string, Planner> planners = [];
@@ -117,10 +117,16 @@ internal sealed class RoutePlanner
             run = scheduler.CreateDelegate<Func<Func<TData, CancellationToken, TPath>, CancellationToken, Task<TPath>>>(service);
             foreach (var mode in Modes)
             {
-                var type = typeof(TData).Assembly.Require($"Navex.Core.Query.I{mode}Planner");
-                var planner = resolve(type) ?? throw new InvalidOperationException($"Missing Navex service {type}");
+                // Refactored builds register Ground/Hybrid directly and expose Flight as a static class.
+                // They can share an assembly version with releases that still register the interfaces.
+                var core = typeof(TData).Assembly;
+                var type = core.GetType($"Navex.Core.Query.I{mode}Planner") ??
+                    core.Require($"Navex.Core.Query.{mode}.{mode}Planner");
                 var plan = type.GetMethod("Plan") ?? throw new MissingMethodException(type.Name, "Plan");
-                var request = plan.GetParameters().SingleOrDefault(p => p.ParameterType.Name == $"{mode}QueryRequest")?.ParameterType
+                var planner = plan.IsStatic ? null :
+                    resolve(type) ?? throw new InvalidOperationException($"Missing Navex service {type}");
+                var request = plan.GetParameters().SingleOrDefault(p => p.ParameterType.Name == $"{mode}QueryRequest" ||
+                    mode != "Hybrid" && p.ParameterType.Name == "PathQueryRequest")?.ParameterType
                     ?? throw new MissingMethodException(type.Name, $"Plan({mode}QueryRequest)");
                 planners[mode] = new(planner, plan, request, [.. plan.GetParameters().Select(p => Bind(p, request, resolve))]);
             }

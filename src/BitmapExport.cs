@@ -104,6 +104,42 @@ internal sealed class BitmapExport
                 low = Vector3.Min(low, p);
                 high = Vector3.Max(high, p);
             }
+        return Write(low, high, file, size, (origin, width, height, stride, pixels) =>
+        {
+            foreach (var poly in polygons)
+                Rasterize(poly, origin, size, width, height, stride, pixels);
+        });
+    }
+
+    // Stream cells twice instead of allocating an array of vertices for every cell in a zone.
+    internal static (Vector3, Vector3) SaveCells(IEnumerable<(Vector3 Low, Vector3 High)> cells, string file, float size)
+    {
+        if (!float.IsFinite(size) || size <= 0) throw new ArgumentOutOfRangeException(nameof(size));
+        var low = new Vector3(float.PositiveInfinity);
+        var high = new Vector3(float.NegativeInfinity);
+        foreach (var cell in cells)
+        {
+            low = Vector3.Min(low, cell.Low);
+            high = Vector3.Max(high, cell.High);
+        }
+        if (low.X > high.X) throw new InvalidOperationException("No reachable cells inside the bitmap bounds");
+        return Write(low, high, file, size, (origin, width, height, stride, pixels) =>
+        {
+            Span<Vector3> quad = stackalloc Vector3[4];
+            foreach (var (a, b) in cells)
+            {
+                quad[0] = a;
+                quad[1] = a with { Z = b.Z };
+                quad[2] = b;
+                quad[3] = b with { Z = a.Z };
+                Rasterize(quad, origin, size, width, height, stride, pixels);
+            }
+        });
+    }
+
+    private static (Vector3, Vector3) Write(Vector3 low, Vector3 high, string file, float size,
+        Action<Vector3, int, int, int, byte[]> draw)
+    {
         low = new Vector3(MathF.Floor(low.X / size), MathF.Floor(low.Y / size), MathF.Floor(low.Z / size)) * size;
         high = new Vector3(MathF.Ceiling(high.X / size), MathF.Ceiling(high.Y / size), MathF.Ceiling(high.Z / size)) * size;
         int width = checked((int)MathF.Round((high.X - low.X) / size));
@@ -113,8 +149,7 @@ internal sealed class BitmapExport
             throw new ArgumentOutOfRangeException(nameof(size), "Empty or oversized bitmap");
         var pixels = new byte[stride * height];
         Array.Fill(pixels, (byte)255);
-        foreach (var poly in polygons)
-            Rasterize(poly, low, size, width, height, stride, pixels);
+        draw(low, width, height, stride, pixels);
 
         int resolution = checked((int)(1024 / size));
         using var writer = new BinaryWriter(File.Create(file));
@@ -141,10 +176,16 @@ internal sealed class BitmapExport
     }
 
     // A convex Detour polygon intersects a horizontal scan line in one contiguous interval.
-    private static void Rasterize(Vector3[] poly, Vector3 origin, float size, int width, int height, int stride, byte[] pixels)
+    private static void Rasterize(ReadOnlySpan<Vector3> poly, Vector3 origin, float size, int width, int height, int stride, byte[] pixels)
     {
-        int top = Math.Max(0, (int)MathF.Ceiling((poly.Min(p => p.Z) - origin.Z) / size - 0.5f));
-        int bottom = Math.Min(height-1, (int)MathF.Floor((poly.Max(p => p.Z) - origin.Z) / size - 0.5f));
+        float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+        foreach (var p in poly)
+        {
+            minZ = MathF.Min(minZ, p.Z);
+            maxZ = MathF.Max(maxZ, p.Z);
+        }
+        int top = Math.Max(0, (int)MathF.Ceiling((minZ - origin.Z) / size - 0.5f));
+        int bottom = Math.Min(height-1, (int)MathF.Floor((maxZ - origin.Z) / size - 0.5f));
         for (int row = top; row <= bottom; row++)
         {
             float z = origin.Z + (row + 0.5f) * size;
