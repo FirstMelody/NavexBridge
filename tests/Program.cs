@@ -337,16 +337,20 @@ using (context.EnterContextualReflection())
     }
     var justAbove = end + Vector3.UnitY * 0.1f;
     object InvokeExecutor(string name, params object[] values) =>
-        executorType.GetMethod(name,BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(executor,values)!;
+        (executorType.GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic) ??
+            throw new MissingMethodException(executorType.FullName, name)).Invoke(executor, values)!;
     // 1.0.8 split landing from continuous steering. DriveLand projects onto live
     // game collision, so verify the handoff without calling the native game.
-    if (nav.GetType("Navex.Runtime.Execution.ContinuousPathFollower") is { } follower)
+    var segmentFollower = nav.GetType("Navex.Runtime.Execution.SegmentFollower");
+    if ((segmentFollower ?? nav.GetType("Navex.Runtime.Execution.ContinuousPathFollower")) is { } follower)
     {
         var action = landing.GetType().Property("Action").GetValue(landing)!;
+        var follows = follower.Method(segmentFollower == null ? "IsContinuousAction" : "IsSegmentAction", action.GetType());
         var driver = nav.Require("Navex.Runtime.Execution.FlightStepDriver");
-        Check(!(bool)follower.GetMethod("IsContinuousAction")!.Invoke(null, [action])! &&
+        Check((bool)follows.Invoke(null, [Enum.Parse(action.GetType(), "Fly")])! &&
+              !(bool)follows.Invoke(null, [action])! &&
               driver.Method("DriveLand", landing.GetType(), typeof(Vector3)).ReturnType.Name == "StepDriveResult",
-            "landing uses the dedicated flight driver, outside waypoint tolerance");
+            $"{follower.Name} follows flight but hands landing to the dedicated flight driver");
     }
     else if (nav.GetType("Navex.Runtime.Execution.StepArrivalEvaluator") is { } evaluator)
         Check(!(bool)evaluator.GetMethod("IsStepReached")!.Invoke(null,[gameControl,landing,null,justAbove,justAbove,true])!,
